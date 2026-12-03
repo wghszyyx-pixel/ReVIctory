@@ -1,4 +1,6 @@
 # ReVIctory 构建工作流（2026-12-04 更新：适配最新 main + 字体修复）
+# 用法：fork ReTerryDavis/ReVIctory → 根目录放 translate.py → 新建 .github/workflows/build.yml → 粘贴本文件 → 提交即触发
+#      （也可以 Actions → Build ReVIctory → Run workflow 手动跑）
 name: Build ReVIctory
 
 on:
@@ -39,7 +41,7 @@ jobs:
             exit 1
           fi
 
-      # 版本由仓库里的 rust-toolchain.toml 决定（仍是 1.98.1，msvc target）
+      # 版本由仓库里的 rust-toolchain.toml 决定（v0.2.0 仍是 1.98.1，msvc target）
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install
