@@ -513,8 +513,60 @@ OVERLAY = {
 
 MAPPING.update(OVERLAY)
 
+# 字体：启动器用 GDI 绘制文字，原字体 Segoe UI 没有中文字形，中文会显示成方框（口口口）。
+# 换成系统自带的中文字体（中文 Windows 一定有），中文才能正常显示。
+MAPPING["Segoe UI"] = "Microsoft YaHei UI"
+MAPPING["Segoe UI Semibold"] = "Microsoft YaHei UI"
+
 # 只在这些目录里替换，避免影响无关代码。
 ROOTS = ["apps/victory/src", "crates/victory-gpu/src"]
+
+# 游戏内 F1 菜单用 egui 默认字体（没有中文字形），需要注入系统中文 TTF 作为回退字体。
+CJK_FONT_FN = r'''/// 中文回退字体：egui 默认字体没有中文字形，不装就会显示为方框。
+fn install_cjk_font(ctx: &egui::Context) {
+    const CANDIDATES: [&str; 3] = [
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\Deng.ttf",
+        r"C:\Windows\Fonts\msyh.ttc",
+    ];
+    let Some(bytes) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("cjk".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
+'''
+
+
+def inject_overlay_font(repo: str) -> bool:
+    """在 overlay/ui.rs 的 apply_style 里注入中文字体（幂等）。"""
+    path = os.path.join(repo, "crates", "victory-gpu", "src", "overlay", "ui.rs")
+    if not os.path.isfile(path):
+        print("overlay/ui.rs not found, skip font injection")
+        return False
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+        text = f.read()
+    if "install_cjk_font" in text:
+        print("overlay font injection already applied")
+        return False
+    anchor_fn = "pub(crate) fn apply_style(ctx: &egui::Context) {"
+    anchor_call = "    ctx.set_visuals(egui::Visuals::dark());"
+    if anchor_fn not in text or anchor_call not in text:
+        print("overlay font injection: anchors not found, skip")
+        return False
+    text = text.replace(anchor_fn, CJK_FONT_FN + anchor_fn, 1)
+    text = text.replace(anchor_call, anchor_call + "\n    install_cjk_font(ctx);", 1)
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.write(text)
+    print("overlay font injection applied")
+    return True
 
 
 def main() -> int:
@@ -547,6 +599,8 @@ def main() -> int:
                         f.write(text)
                     changed_files += 1
                     print(f"translated: {os.path.relpath(path, repo)}")
+
+    inject_overlay_font(repo)
 
     # 部分字面量可能带转义或拼接，找不到属正常：只报告数量，不失败。
     not_found = len(missing)
