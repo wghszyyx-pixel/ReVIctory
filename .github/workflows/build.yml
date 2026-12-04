@@ -1,12 +1,9 @@
-# ReVIctory 构建工作流（2026-12-04 更新：适配最新 main + 字体修复）
-# 用法：fork ReTerryDavis/ReVIctory → 根目录放 translate.py → 新建 .github/workflows/build.yml → 粘贴本文件 → 提交即触发
-#      （也可以 Actions → Build ReVIctory → Run workflow 手动跑）
+# ReVIctory 纯构建工作流（不含汉化）
+# 用法：放进 .github/workflows/build.yml → Actions → Build ReVIctory → Run workflow
 name: Build ReVIctory
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -25,23 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # 汉化：把源码里的英文界面字面量替换成中文（translate.py 放在仓库根目录）
-      - name: Apply Chinese translation
-        run: python -u translate.py
-
-      # 确认翻译真的改到了文件（否则说明路径/锚点变了，早点失败好排查）
-      - name: Verify translation applied
-        shell: bash
-        run: |
-          changed=$(git diff --name-only | wc -l)
-          echo "translated files: $changed"
-          git --no-pager diff --stat
-          if [ "$changed" -lt 1 ]; then
-            echo "::error::translate.py changed nothing - repository layout may have moved"
-            exit 1
-          fi
-
-      # 版本由仓库里的 rust-toolchain.toml 决定（v0.2.0 仍是 1.98.1，msvc target）
+      # rust-toolchain.toml 锁定的版本（当前 1.98.1，msvc target）
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install
@@ -64,17 +45,14 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/victory.exe dist/
           Copy-Item target/diag/victory.exe dist/victory-diag.exe
-          Copy-Item victory.example.toml dist/
-          Copy-Item scripts/portable dist/portable -Recurse
           Set-Content dist/VERSION.txt -Value "ReVIctory commit $sha, built $date UTC" -Encoding utf8
-          Get-ChildItem dist -Recurse -File | ForEach-Object {
-            $rel = Resolve-Path -Relative $_.FullName
-            '{0,12:N0}  {1}  {2}' -f $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $rel
+          Get-ChildItem dist -File | ForEach-Object {
+            '{0,12:N0}  {1}  {2}' -f $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name
           }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: revictory-windows-x64
+          name: victory-windows-x64
           path: dist
           if-no-files-found: error
           retention-days: 14
