@@ -60,8 +60,10 @@
 //!    metadata disable flag while preserving temporary cutscene/ragdoll/cover
 //!    safety, suppress `IsHoodCam` (`FUN_14510c6b0`) while in First Person so
 //!    `0x6ab000` Hood rules do not override interior cockpit rules, and redirect
-//!    any remaining `mode == 3` (Hood) attach position in `FUN_14427e590` to
-//!    `case 1` (`FUN_14427e620`, interior vehicle seat).
+//!    vehicle seat/hood attach positions (`mode == 1 | 2 | 3`) in `FUN_14427e590`
+//!    to `case 0` (`FUN_14427e850`, driver ped head bone transformed into
+//!    vehicle-local space) so interior First Person always sits at eye level
+//!    instead of the uncalibrated `seat_dside_f` pelvis cushion.
 //!
 //! All site bytes are compared before anything is written; another build of
 //! the title is left alone and logged.
@@ -137,9 +139,30 @@ static FP_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Packed diagnostic snapshot `(now_fp, in_veh, cam_dir_bec, cam_hash)` so
 /// vehicle / camera-class transitions while First Person is active log once.
 static FP_LAST_DIAG: AtomicU64 = AtomicU64::new(0);
-/// Last logged attach mode in `FUN_14427e590` (with bit 31 set when `mode == 3`
-/// Hood was redirected to interior seat `mode == 1`).
-static FP_LAST_ATTACH_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Bitmask of `FUN_14427e590` attach modes already logged (prevents 2x/frame
+/// log spam when `mode=0` and `mode=2` both evaluate every frame in vehicles).
+static FP_LOGGED_MODES: AtomicU32 = AtomicU32::new(0);
+/// Cached immutable metadata pointer from `mode == 0` (`FUN_14427e850`), carrying
+/// the native ped head/eye bone tag at `+0x20` and head-to-eye offset at `+0x40`.
+static FP_HEAD_META_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// 16-byte-aligned fallback metadata (`0x44c410da`) used only if a vehicle
+/// attach frame runs before `mode == 0` has been observed once. Sets bone tag
+/// `+0x20 = 0x796e` (`SKEL_Head`) and `+0xb9 = 0` (`blend = 1.0`).
+#[repr(C, align(16))]
+struct FallbackHeadMeta([u8; 0xc0]);
+
+const fn make_fallback_head_meta() -> FallbackHeadMeta {
+    let mut buf = [0u8; 0xc0];
+    let bone = 0x796eu32.to_le_bytes(); // RAGE SKEL_Head
+    buf[0x20] = bone[0];
+    buf[0x21] = bone[1];
+    buf[0x22] = bone[2];
+    buf[0x23] = bone[3];
+    FallbackHeadMeta(buf)
+}
+
+static FALLBACK_HEAD_META: FallbackHeadMeta = make_fallback_head_meta();
 
 /// Base address of the patched title image (used by runtime callbacks).
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -168,7 +191,7 @@ static ADDR_SET_VIEW_MODE: AtomicUsize = AtomicUsize::new(0);
 static ADDR_GAMEPLAY_DIRECTOR_PTR: AtomicUsize = AtomicUsize::new(0);
 static ADDR_FOLLOW_VEHICLE_PTR: AtomicUsize = AtomicUsize::new(0);
 static ADDR_FP_ATTACH_ORIG: AtomicUsize = AtomicUsize::new(0);
-static ADDR_FP_SEAT_POS: AtomicUsize = AtomicUsize::new(0);
+static ADDR_FP_HEAD_POS: AtomicUsize = AtomicUsize::new(0);
 static ADDR_FP_PITCH_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
 /// Cloned vtables for our custom native On/Off toggle widgets (populated in
@@ -1241,15 +1264,22 @@ pub unsafe extern "system" fn fp_is_hood_cam(mgr: *const u8) -> u8 {
 
 /// Hook 8e (`+0x427e590`, `FUN_14427e590` `camFirstPersonPositionBehavior`):
 /// intercepts the 4-way vehicle/ped attach position switch (`mode = *(meta + 0x1c)`):
-/// - `0`: ped head (`FUN_14427e850`)
+/// - `0`: ped head bone (`FUN_14427e850`) — works in BOTH ped-local space
+///   (`attach == ped`) and vehicle-local space (`attach == veh`), transforming
+///   the driver's live world-space head bone via `FUN_144a20e80` into the
+///   vehicle's local frame.
 /// - `1`: vehicle interior seat (`FUN_14427e620`, `*(model_info + 0x3b8) + 0x10`)
-/// - `2`: vehicle animated seat bone (`FUN_14427ebc0`)
+/// - `2`: vehicle animated seat bone (`FUN_14427ebc0`) — in 1.0.2.1 many cars
+///   have unpopulated `FirstPersonSeatOffset` (`[0, 0, 0]`), leaving `mode == 2`
+///   at the raw `seat_dside_f` pelvis cushion inside the driver's legs/shorts.
 /// - `3`: vehicle Hood (`FUN_14427f020`, `*(model_info + 0x3b8) + 0x20`)
 ///
-/// Whenever [`FIRST_PERSON_ENABLED`] is on and `mode == 3` (Hood) is requested
-/// with a valid ped & vehicle, redirects to `case 1` (`FUN_14427e620`) followed
-/// by `FUN_14427f050` so vehicles always render from the interior cockpit seat
-/// instead of the hood.
+/// Whenever `mode == 0` runs, we cache its immutable metadata pointer
+/// (`FP_HEAD_META_PTR`, carrying the native ped head/eye bone tag at `+0x20`
+/// and eye offset at `+0x40`). Whenever `FIRST_PERSON_ENABLED` is on and a
+/// vehicle attach (`mode == 1 | 2 | 3`, `ped != veh`) runs, we evaluate
+/// `FUN_14427e850` with the cached ped-head metadata so interior vehicle First
+/// Person always sits at the driver's actual eye level in every vehicle.
 ///
 /// # Safety
 /// Arguments must be the valid pointers passed by `FUN_14427e020`.
@@ -1261,49 +1291,100 @@ pub unsafe extern "system" fn fp_veh_attach_pos(
     offset: *mut [f32; 4],
 ) {
     type AttachOrigFn = unsafe extern "system" fn(*mut u8, *mut [f32; 4], *const u8, *const u8, *mut [f32; 4]);
-    type SeatPosFn = unsafe extern "system" fn(*mut [f32; 4], *const u8, *const u8);
+    type HeadPosFn = unsafe extern "system" fn(*mut u8, *mut [f32; 4], *const u8, *const u8, *mut [f32; 4]);
     type PitchCurveFn = unsafe extern "system" fn(*mut u8, *mut [f32; 4]);
 
-    let mode = if !behavior.is_null() {
+    let (meta, mode) = if !behavior.is_null() {
         // SAFETY: `*(behavior + 0x48)` points to the `0x44c410da` metadata
         // whose attach-mode enum `u32` lives at `+0x1c`.
         unsafe {
             let meta = behavior.add(0x48).cast::<*const u8>().read();
-            if !meta.is_null() { meta.add(0x1c).cast::<u32>().read() } else { u32::MAX }
+            let mode = if !meta.is_null() { meta.add(0x1c).cast::<u32>().read() } else { u32::MAX };
+            (meta, mode)
         }
     } else {
-        u32::MAX
+        (std::ptr::null(), u32::MAX)
     };
 
-    let redirect_hood =
-        mode == 3 && FIRST_PERSON_ENABLED.load(Ordering::Acquire) && !out_pos.is_null() && !ped.is_null() && !veh.is_null();
-
-    let logged_mode = if redirect_hood { 0x8000_0003 } else { mode };
-    if FP_LAST_ATTACH_MODE.swap(logged_mode, Ordering::AcqRel) != logged_mode {
-        tracing::info!(
-            mode,
-            redirected_hood_to_seat = redirect_hood,
-            has_ped = !ped.is_null(),
-            has_veh = !veh.is_null(),
-            "first_person: attach position mode changed"
-        );
+    // Capture the native on-foot ped-head metadata pointer (`mode == 0`) so
+    // vehicle First Person reuses the exact same head/eye bone tag and offset.
+    if mode == 0 && !meta.is_null() {
+        // SAFETY: `meta` is a valid `0x44c410da` metadata object; `+0x20` is `bone_tag`.
+        let bone_tag = unsafe { meta.add(0x20).cast::<u32>().read() };
+        if bone_tag != 0 {
+            FP_HEAD_META_PTR.store(meta as usize, Ordering::Release);
+        }
     }
 
-    if redirect_hood {
-        let seat_fn_addr = ADDR_FP_SEAT_POS.load(Ordering::Acquire);
+    let redirect_veh_to_head = matches!(mode, 1..=3)
+        && FIRST_PERSON_ENABLED.load(Ordering::Acquire)
+        && !out_pos.is_null()
+        && !ped.is_null()
+        && !veh.is_null()
+        && ped != veh;
+
+    if redirect_veh_to_head {
+        let head_fn_addr = ADDR_FP_HEAD_POS.load(Ordering::Acquire);
         let pitch_fn_addr = ADDR_FP_PITCH_OFFSET.load(Ordering::Acquire);
-        if seat_fn_addr != 0 && pitch_fn_addr != 0 {
-            // SAFETY: mirrors `FUN_14427e590` `case 1`: zeroes `*out_pos`, computes
-            // interior vehicle seat position via `FUN_14427e620(out_pos, ped, veh)`,
-            // and applies pitch-curve offsets via `FUN_14427f050(behavior, offset)`.
+        if head_fn_addr != 0 && pitch_fn_addr != 0 {
+            let cached_meta = FP_HEAD_META_PTR.load(Ordering::Acquire);
+            let head_meta_ptr = if cached_meta != 0 {
+                cached_meta as *const u8
+            } else {
+                std::ptr::addr_of!(FALLBACK_HEAD_META).cast::<u8>()
+            };
+            // `FUN_14427e850` only reads `*(behavior + 0x48)` (the metadata pointer).
+            // Using a stack scratch behavior avoids mutating the title's live object.
+            let mut fake_beh = [0usize; 12];
+            fake_beh[0x48 / std::mem::size_of::<usize>()] = head_meta_ptr as usize;
+            let mut head_pos = [0.0f32; 4];
+            let mut head_off = [0.0f32; 4];
+            // SAFETY: `head_fn` is `FUN_14427e850` (`case 0` of `FUN_14427e590`).
+            // Because `ped != veh`, it takes the `else` branch that evaluates
+            // `FUN_144a20e80(ped, bone_tag, ...)` and transforms the driver's
+            // world-space head bone into `veh`-local coordinates.
             unsafe {
-                out_pos.write([0.0; 4]);
-                let seat_fn: SeatPosFn = std::mem::transmute(seat_fn_addr);
-                let pitch_fn: PitchCurveFn = std::mem::transmute(pitch_fn_addr);
-                seat_fn(out_pos, ped, veh);
-                pitch_fn(behavior, offset);
+                let head_fn: HeadPosFn = std::mem::transmute(head_fn_addr);
+                head_fn(fake_beh.as_mut_ptr().cast(), &mut head_pos, ped, veh, &mut head_off);
             }
-            return;
+            let valid = head_pos[0].is_finite()
+                && head_pos[1].is_finite()
+                && head_pos[2].is_finite()
+                && (head_pos[0] != 0.0 || head_pos[1] != 0.0 || head_pos[2] != 0.0);
+            if valid {
+                // SAFETY: writes validated vehicle-local eye coordinates into
+                // `*out_pos`, replaces any seat/hood metadata offset with the
+                // ped-head eye offset (`*(head_meta + 0x40)`), and applies the
+                // pitch-curve helper `FUN_14427f050(behavior, offset)`.
+                unsafe {
+                    let head_meta_off = head_meta_ptr.add(0x40).cast::<[f32; 4]>().read();
+                    out_pos.write(head_pos);
+                    if !offset.is_null() {
+                        offset.write(head_meta_off);
+                    }
+                    let pitch_fn: PitchCurveFn = std::mem::transmute(pitch_fn_addr);
+                    pitch_fn(behavior, offset);
+
+                    let bit = 1u32 << mode;
+                    if (FP_LOGGED_MODES.fetch_or(bit, Ordering::AcqRel) & bit) == 0 {
+                        let head_bone = head_meta_ptr.add(0x20).cast::<u32>().read();
+                        let orig_bone = if !meta.is_null() { meta.add(0x20).cast::<u32>().read() } else { 0 };
+                        let orig_off =
+                            if !meta.is_null() { meta.add(0x40).cast::<[f32; 4]>().read() } else { [0.0; 4] };
+                        tracing::info!(
+                            mode,
+                            used_cached_meta = cached_meta != 0,
+                            head_bone = format_args!("0x{head_bone:08x}"),
+                            orig_bone = format_args!("0x{orig_bone:08x}"),
+                            head_pos = ?head_pos,
+                            head_meta_off = ?head_meta_off,
+                            orig_meta_off = ?orig_off,
+                            "first_person: redirected vehicle attach to driver head bone"
+                        );
+                    }
+                }
+                return;
+            }
         }
     }
 
@@ -1314,6 +1395,26 @@ pub unsafe extern "system" fn fp_veh_attach_pos(
         unsafe {
             let orig: AttachOrigFn = std::mem::transmute(orig_addr);
             orig(behavior, out_pos, ped, veh, offset);
+        }
+    }
+
+    if mode < 4 {
+        let bit = 1u32 << mode;
+        if (FP_LOGGED_MODES.fetch_or(bit, Ordering::AcqRel) & bit) == 0 {
+            // SAFETY: diagnostic snapshot of metadata and computed attach position.
+            unsafe {
+                let bone = if !meta.is_null() { meta.add(0x20).cast::<u32>().read() } else { 0 };
+                let m_off = if !meta.is_null() { meta.add(0x40).cast::<[f32; 4]>().read() } else { [0.0; 4] };
+                let pos = if !out_pos.is_null() { out_pos.read() } else { [0.0; 4] };
+                tracing::info!(
+                    mode,
+                    bone = format_args!("0x{bone:08x}"),
+                    meta_off = ?m_off,
+                    pos = ?pos,
+                    same_entity = ped == veh,
+                    "first_person: observed native attach position mode"
+                );
+            }
         }
     }
 }
@@ -1491,10 +1592,10 @@ pub struct Layout {
     pub is_hood_cam_at: usize,
     pub is_hood_cam_head: &'static [u8],
     /// `FUN_14427e590` (`camFirstPersonPositionBehavior` attach switch) and its
-    /// interior seat (`FUN_14427e620`) + pitch curve (`FUN_14427f050`) helpers.
+    /// ped-head (`FUN_14427e850`) + pitch curve (`FUN_14427f050`) helpers.
     pub fp_attach_pos_at: usize,
     pub fp_attach_pos_head: &'static [u8],
-    pub fp_seat_pos_at: usize,
+    pub fp_head_pos_at: usize,
     pub fp_pitch_offset_at: usize,
 }
 
@@ -1621,7 +1722,7 @@ pub const TITLE: Layout = Layout {
         0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0, 0x48, 0x8b, 0x7c, 0x24, 0x60, 0x48, 0x89, 0xce, 0xc5, 0xf8,
         0x29, 0x02, 0x48, 0x8b,
     ],
-    fp_seat_pos_at: 0x427_e620,
+    fp_head_pos_at: 0x427_e850,
     fp_pitch_offset_at: 0x427_f050,
 };
 
@@ -2043,13 +2144,14 @@ pub unsafe fn apply(base: usize, size: usize, layout: &Layout) -> Patched {
         Ordering::Release,
     );
     ADDR_FP_ATTACH_ORIG.store(fp_att_stub_at + FP_ATTACH_TRAMP_OFF, Ordering::Release);
-    ADDR_FP_SEAT_POS.store(base + layout.fp_seat_pos_at, Ordering::Release);
+    ADDR_FP_HEAD_POS.store(base + layout.fp_head_pos_at, Ordering::Release);
     ADDR_FP_PITCH_OFFSET.store(base + layout.fp_pitch_offset_at, Ordering::Release);
     LAST_VIEW_MODE_MGR.store(0, Ordering::Release);
     FP_JUST_EXITED.store(false, Ordering::Release);
     FP_WAS_ACTIVE.store(false, Ordering::Release);
     FP_LAST_DIAG.store(0, Ordering::Release);
-    FP_LAST_ATTACH_MODE.store(u32::MAX, Ordering::Release);
+    FP_LOGGED_MODES.store(0, Ordering::Release);
+    FP_HEAD_META_PTR.store(0, Ordering::Release);
     FPS_COUNTER_ATTACHED.store(false, Ordering::Release);
     FPS_LAST_QPC.store(0, Ordering::Relaxed);
     for entry in &FPS_RING_DT {
@@ -2496,10 +2598,18 @@ mod tests {
             }
         }
 
-        extern "system" fn fake_seat_pos(out_pos: *mut [f32; 4], _ped: *const u8, _veh: *const u8) {
-            // SAFETY: test passes a valid writable `[f32; 4]` out buffer.
+        extern "system" fn fake_head_pos(
+            behavior: *mut u8,
+            out_pos: *mut [f32; 4],
+            _ped: *const u8,
+            _veh: *const u8,
+            _offset: *mut [f32; 4],
+        ) {
+            // SAFETY: `behavior + 0x48` holds the metadata pointer with bone tag at `+0x20`.
             unsafe {
-                out_pos.write([1.0, 2.0, 3.0, 0.0]);
+                let meta = behavior.add(0x48).cast::<*const u8>().read();
+                let bone = meta.add(0x20).cast::<u32>().read();
+                out_pos.write([bone as f32, 0.2, 0.72, 0.0]);
             }
         }
 
@@ -2641,7 +2751,7 @@ mod tests {
             emit_thunk(image.add(0x1100), fake_cycle_view_mode as *const () as usize);
             emit_thunk(image.add(0x1120), fake_enforce_fp as *const () as usize);
             emit_thunk(image.add(0x1140), fake_set_view_mode as *const () as usize);
-            emit_thunk(image.add(0x1160), fake_seat_pos as *const () as usize);
+            emit_thunk(image.add(0x1160), fake_head_pos as *const () as usize);
             emit_thunk(image.add(0x1180), fake_pitch_offset as *const () as usize);
 
             // Fake vt0 (0x1200) and vt9 (0x1300) filled with `fake_noop`.
@@ -2716,7 +2826,7 @@ mod tests {
                 is_hood_cam_head: is_hood_bytes,
                 fp_attach_pos_at: 0xd40,
                 fp_attach_pos_head: fp_att_head,
-                fp_seat_pos_at: 0x1160,
+                fp_head_pos_at: 0x1160,
                 fp_pitch_offset_at: 0x1180,
             };
 
@@ -2881,29 +2991,39 @@ mod tests {
             fake_vm[0xdb] = 0;
             fake_vm[0xe6] = 0;
 
-            // Hook 8e (FUN_14427e590): redirects mode=3 (Hood) to interior seat + pitch curve when
-            // FIRST_PERSON_ENABLED is on, while forwarding mode=1/2 untouched through the original trampoline!
+            // Hook 8e (FUN_14427e590): captures mode=0 head-bone metadata and redirects vehicle
+            // attach modes (1/2/3) to FUN_14427e850 (driver head bone in vehicle-local space) +
+            // head-to-eye offset + pitch curve when FIRST_PERSON_ENABLED is on!
             let fp_att_call: extern "system" fn(*mut u8, *mut [f32; 4], *const u8, *const u8, *mut [f32; 4]) =
                 std::mem::transmute(image.add(0xd40));
-            let mut fake_meta = [0u8; 0x40];
+            let mut head_meta = [0u8; 0xc0];
+            head_meta.as_mut_ptr().add(0x1c).cast::<u32>().write(0); // mode=0 (ped head)
+            head_meta.as_mut_ptr().add(0x20).cast::<u32>().write(0x1234); // captured head bone tag
+            head_meta.as_mut_ptr().add(0x40).cast::<[f32; 4]>().write([0.0, 0.08, 0.05, 0.0]);
+
+            let mut veh_meta = [0u8; 0xc0];
             let mut fake_beh = [0u8; 0x60];
-            fake_beh.as_mut_ptr().add(0x48).cast::<*const u8>().write(fake_meta.as_ptr());
             let fake_ped = [1u8; 16];
             let fake_veh = [2u8; 16];
             let mut out_pos = [0.0f32; 4];
             let mut offset = [0.0f32; 4];
 
-            // mode=3 (Hood) with FP ON -> redirected to fake_seat_pos ([1, 2, 3, 0]) + fake_pitch_offset (+0.25z)!
-            fake_meta.as_mut_ptr().add(0x1c).cast::<u32>().write(3);
-            fp_att_call(fake_beh.as_mut_ptr(), &mut out_pos, fake_ped.as_ptr(), fake_veh.as_ptr(), &mut offset);
-            assert_eq!(out_pos, [1.0, 2.0, 3.0, 0.0]);
-            assert_eq!(offset[2], 0.25);
-
-            // mode=1 (Interior Seat) -> forwarded straight to original trampoline (writes 99.0f sentinel).
-            fake_meta.as_mut_ptr().add(0x1c).cast::<u32>().write(1);
-            out_pos = [0.0; 4];
-            fp_att_call(fake_beh.as_mut_ptr(), &mut out_pos, fake_ped.as_ptr(), fake_veh.as_ptr(), &mut offset);
+            // mode=0 (ped head) -> runs original trampoline (99.0f sentinel) and caches `head_meta`.
+            fake_beh.as_mut_ptr().add(0x48).cast::<*const u8>().write(head_meta.as_ptr());
+            fp_att_call(fake_beh.as_mut_ptr(), &mut out_pos, fake_ped.as_ptr(), fake_ped.as_ptr(), &mut offset);
             assert_eq!(out_pos[0], 99.0);
+            assert_eq!(FP_HEAD_META_PTR.load(Ordering::Acquire), head_meta.as_ptr() as usize);
+
+            // mode=2 (vehicle seat bone) & mode=3 (Hood) -> redirected to fake_head_pos with cached head_meta!
+            fake_beh.as_mut_ptr().add(0x48).cast::<*const u8>().write(veh_meta.as_ptr());
+            for m in [1u32, 2, 3] {
+                veh_meta.as_mut_ptr().add(0x1c).cast::<u32>().write(m);
+                out_pos = [0.0; 4];
+                offset = [0.0; 4];
+                fp_att_call(fake_beh.as_mut_ptr(), &mut out_pos, fake_ped.as_ptr(), fake_veh.as_ptr(), &mut offset);
+                assert_eq!(out_pos, [0x1234u32 as f32, 0.2, 0.72, 0.0]);
+                assert_eq!(offset, [0.0, 0.08, 0.30, 0.0]); // 0.05 head eye offset + 0.25 pitch curve
+            }
 
             // On-foot cycle also works identically (0 -> 1 -> 2 -> FP -> 0).
             FAKE_IN_VEHICLE.store(false, Ordering::Release);
@@ -2975,7 +3095,8 @@ mod tests {
             LAST_VIEW_MODE_MGR.store(0, Ordering::Release);
             FP_JUST_EXITED.store(false, Ordering::Release);
             FP_WAS_ACTIVE.store(false, Ordering::Release);
-            FP_LAST_ATTACH_MODE.store(u32::MAX, Ordering::Release);
+            FP_LOGGED_MODES.store(0, Ordering::Release);
+            FP_HEAD_META_PTR.store(0, Ordering::Release);
             VirtualFree(image.cast(), 0, MEM_RELEASE);
         }
     }
