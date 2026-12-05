@@ -16,7 +16,7 @@ use egui::epaint::{CornerRadius, Mesh, Shadow};
 use egui::{Align, Align2, Color32, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use super::feed::TitleKnob;
-use crate::live::{Entry, HudCorner, HudStyle, Kind};
+use crate::live::{Entry, HudCorner, HudStyle, Kind, MenuLayout};
 
 /// egui has a text field's keyboard focus (Esc is then its, not the menu's).
 static WANTS_KEYBOARD: AtomicBool = AtomicBool::new(false);
@@ -54,7 +54,6 @@ const fn white_alpha(alpha: u8) -> Color32 {
 // ============================================================================
 // Tactical Slate Palette (matte obsidian + architectural hairlines + Vice Amber)
 // ============================================================================
-const DRAWER_BG: Color32 = rgba(11, 12, 15, 244);
 const GLASS_PANEL: Color32 = rgba(18, 21, 29, 236);
 const GLASS_PANEL_HOVER: Color32 = rgba(25, 29, 40, 245);
 const GLASS_WELL: Color32 = rgba(9, 10, 13, 244);
@@ -527,18 +526,6 @@ fn share_color(pct: f64, warn: f64, bad: f64) -> Color32 {
     } else {
         TEXT
     }
-}
-
-/// Horizontal gradient band from `left` to `right`.
-fn gradient(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), left);
-    mesh.colored_vertex(rect.right_top(), right);
-    mesh.colored_vertex(rect.right_bottom(), right);
-    mesh.colored_vertex(rect.left_bottom(), left);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn hairline(ui: &mut egui::Ui) {
@@ -1300,6 +1287,463 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
         });
 }
 
+/// Draws crisp text with a dark outline and subtle drop shadow matching the
+/// in-game HUD typography (e.g. cash readout and map clock).
+fn draw_outlined_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    outline: Color32,
+    offset: f32,
+) {
+    for (dx, dy) in [
+        (-offset, 0.0),
+        (offset, 0.0),
+        (0.0, -offset),
+        (0.0, offset),
+        (-offset * 0.72, -offset * 0.72),
+        (offset * 0.72, -offset * 0.72),
+        (-offset * 0.72, offset * 0.72),
+        (offset * 0.72, offset * 0.72),
+        (0.0, offset * 1.45),
+    ] {
+        painter.text(pos + vec2(dx, dy), align, text, font.clone(), outline);
+    }
+    painter.text(pos, align, text, font, color);
+}
+
+/// Appends a filled circular arc band (`r_inner..r_outer`) from `a0` to `a1`
+/// radians (screen coords: `0` = right, `+PI/2` = down, clockwise).
+fn paint_arc_band(
+    painter: &egui::Painter,
+    center: Pos2,
+    r_inner: f32,
+    r_outer: f32,
+    a0: f32,
+    a1: f32,
+    steps: usize,
+    color: Color32,
+) {
+    if steps == 0 || (a1 - a0).abs() < 1e-4 {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    for i in 0..=steps {
+        let f = i as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * f;
+        let (sin, cos) = a.sin_cos();
+        let p_in = pos2(center.x + cos * r_inner, center.y + sin * r_inner);
+        let p_out = pos2(center.x + cos * r_outer, center.y + sin * r_outer);
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(p_in, color);
+        mesh.colored_vertex(p_out, color);
+        if i > 0 {
+            mesh.add_triangle(base - 2, base - 1, base);
+            mesh.add_triangle(base - 1, base + 1, base);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Draws a smooth circular arc stroke from `a0` to `a1` radians.
+fn paint_arc_stroke(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    a0: f32,
+    a1: f32,
+    steps: usize,
+    stroke: Stroke,
+) {
+    if steps == 0 || (a1 - a0).abs() < 1e-4 {
+        return;
+    }
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let f = i as f32 / steps as f32;
+            let a = a0 + (a1 - a0) * f;
+            let (sin, cos) = a.sin_cos();
+            pos2(center.x + cos * radius, center.y + sin * radius)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// Renders the bottom-right frameless circular open-arc Vehicle Speedometer HUD
+/// (Forza-style open-arc tachometer + game HUD palette: dark charcoal medallions,
+/// Vice Mint `#68F0D4`, Vice Pastel Pink `#F5A2C2`, Vice Hot Pink `#F04480`, and
+/// bold black-outlined white speed numerals). Only invoked when the F1 toggle is
+/// enabled AND the player is currently seated inside a vehicle.
+pub(crate) fn vehicle_speedo(ctx: &egui::Context, t: &super::feed::VehicleTelemetry, metric: bool) {
+    let opacity = crate::live::HUD_OPACITY.get().clamp(0.30, 1.0);
+    let alpha = |a: f32| (a * opacity).clamp(0.0, 1.0);
+
+    // Game HUD color tokens (matched to status bars, medallions & map icons)
+    let hud_outline = rgba_f(16, 18, 24, alpha(0.95));
+    let hud_medallion = rgba_f(34, 36, 44, alpha(0.92));
+    let hud_mint = rgba_f(104, 240, 212, alpha(1.0));
+    let hud_mint_soft = rgba_f(104, 240, 212, alpha(0.32));
+    let hud_pastel_pink = rgba_f(245, 162, 194, alpha(1.0));
+    let hud_hot_pink = rgba_f(240, 68, 128, alpha(1.0));
+    let hud_white = rgba_f(250, 251, 253, alpha(1.0));
+    let hud_white_dim = rgba_f(220, 224, 234, alpha(0.34));
+    let hud_muted = rgba_f(198, 204, 216, alpha(0.76));
+
+    let speed = if metric { t.speed_mps * 3.6 } else { t.speed_mps * 2.236_936_3 };
+    let speed_disp = speed.round().clamp(0.0, 999.0) as u32;
+    let unit = if metric { "KM/H" } else { "MPH" };
+
+    // Determine dynamic RPM scale (e.g. 0..9 for an 8.5k car, 0..7 for a 6.5k car).
+    let max_k = if t.has_rpm && t.redline_rpm > 1000.0 {
+        ((t.redline_rpm / 1000.0).ceil() as u32).clamp(4, 12)
+    } else {
+        8
+    };
+    let scale_max_rpm = max_k as f32 * 1000.0;
+    let redline_start_frac = if t.has_rpm && scale_max_rpm > 0.0 {
+        ((t.redline_rpm * 0.86) / scale_max_rpm).clamp(0.72, 0.90)
+    } else {
+        0.84
+    };
+    let dial_frac = if t.has_rpm && scale_max_rpm > 0.0 {
+        (t.rpm / scale_max_rpm).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let redlining = t.has_rpm && t.rpm_frac >= 0.88;
+    let shift_warn = t.has_rpm && t.rpm_frac >= 0.82;
+    let reversing = t.gear == -1 || t.forward_speed_mps < -0.5;
+
+    // Arc geometry in screen coordinates (0 rad = 3 o'clock, +PI/2 = 6 o'clock).
+    // Sweep 226° clockwise from 130° (bottom-left) over the top to 356° (right),
+    // leaving the bottom-right quadrant cleanly open for the big digital speed.
+    let a_start = 130.0_f32.to_radians();
+    let a_end = 356.0_f32.to_radians();
+    let a_span = a_end - a_start;
+    let angle_for = |frac: f32| a_start + a_span * frac.clamp(0.0, 1.0);
+
+    egui::Area::new(egui::Id::new("victory vehicle speedo"))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-28.0, -24.0))
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            let canvas_size = vec2(226.0, 206.0);
+            let (rect, _) = ui.allocate_exact_size(canvas_size, Sense::hover());
+            let p = ui.painter();
+
+            // Dial center sits slightly upper-left inside the canvas so the
+            // bottom-right speed readout fits naturally inside the open arc cutout.
+            let center = pos2(rect.min.x + 102.0, rect.min.y + 102.0);
+            let r_outer = 84.0;
+            let r_band_in = 73.0;
+            let r_ticks_in = 69.0;
+            let r_nums = 57.5;
+            let r_hub = 23.0;
+
+            // 1. Soft frameless radial dark scrim behind the dial for universal
+            //    day/night readability (zero box borders).
+            p.circle_filled(center, r_outer + 8.0, rgba_f(14, 16, 22, alpha(0.28)));
+            p.circle_filled(center, r_outer - 2.0, rgba_f(14, 16, 22, alpha(0.38)));
+
+            // 2. Tachometer arc track + redline zone + live sweeping fill.
+            let a_red = angle_for(redline_start_frac);
+            let a_cur = angle_for(dial_frac);
+
+            // Base track (midnight charcoal matching HUD bars)
+            paint_arc_band(p, center, r_band_in, r_outer, a_start, a_red, 44, rgba_f(32, 34, 42, alpha(0.76)));
+            // Redline zone track (Vice Hot Pink)
+            paint_arc_band(
+                p,
+                center,
+                r_band_in,
+                r_outer,
+                a_red,
+                a_end,
+                16,
+                if redlining { hud_hot_pink } else { rgba_f(240, 68, 128, alpha(0.58)) },
+            );
+
+            // Live RPM sweep fill along the arc band
+            if t.has_rpm && dial_frac > 0.005 {
+                let sweep_normal_end = a_cur.min(a_red);
+                if sweep_normal_end > a_start {
+                    // Two-tone sweep: clean luminous white-mint climbing into Vice Mint
+                    let a_mid = a_start + (a_red - a_start) * 0.65;
+                    let seg1 = sweep_normal_end.min(a_mid);
+                    paint_arc_band(p, center, r_band_in + 1.0, r_outer - 1.0, a_start, seg1, 28, rgba_f(232, 238, 244, alpha(0.88)));
+                    if sweep_normal_end > a_mid {
+                        paint_arc_band(p, center, r_band_in + 1.0, r_outer - 1.0, a_mid, sweep_normal_end, 18, hud_mint);
+                    }
+                }
+                if a_cur > a_red {
+                    paint_arc_band(p, center, r_band_in + 0.5, r_outer - 0.5, a_red, a_cur, 14, hud_hot_pink);
+                }
+            }
+
+            // Crisp dark outer perimeter border + subtle inner rim hairline
+            paint_arc_stroke(p, center, r_outer + 0.8, a_start, a_end, 64, Stroke::new(2.0_f32, hud_outline));
+            paint_arc_stroke(p, center, r_band_in, a_start, a_end, 56, Stroke::new(1.0_f32, rgba_f(16, 18, 24, alpha(0.80))));
+
+            // 3. Major & minor tick marks + radial RPM numerals (`0..=max_k`)
+            let total_half_steps = max_k * 2;
+            for step in 0..=total_half_steps {
+                let f = step as f32 / total_half_steps as f32;
+                let a = angle_for(f);
+                let (sin, cos) = a.sin_cos();
+                let is_major = step % 2 == 0;
+                let in_red = f >= redline_start_frac - 0.005;
+                let lit = t.has_rpm && f <= dial_frac + 0.01;
+
+                let tick_inner = if is_major { r_ticks_in } else { r_band_in + 2.0 };
+                let tick_outer = r_outer - 0.5;
+                let tick_w = if is_major { 1.8_f32 } else { 1.1_f32 };
+                let tick_col = if in_red {
+                    if lit || redlining { hud_white } else { hud_hot_pink }
+                } else if lit {
+                    hud_outline
+                } else if is_major {
+                    rgba_f(235, 239, 246, alpha(0.82))
+                } else {
+                    rgba_f(180, 188, 202, alpha(0.45))
+                };
+                p.line_segment(
+                    [
+                        pos2(center.x + cos * tick_inner, center.y + sin * tick_inner),
+                        pos2(center.x + cos * tick_outer, center.y + sin * tick_outer),
+                    ],
+                    Stroke::new(tick_w, tick_col),
+                );
+
+                if is_major {
+                    let k = step / 2;
+                    let num_pos = pos2(center.x + cos * r_nums, center.y + sin * r_nums);
+                    let num_col = if in_red {
+                        hud_hot_pink
+                    } else if lit {
+                        hud_white
+                    } else {
+                        hud_muted
+                    };
+                    draw_outlined_text(
+                        p,
+                        num_pos,
+                        Align2::CENTER_CENTER,
+                        &k.to_string(),
+                        FontId::proportional(11.0),
+                        num_col,
+                        rgba_f(12, 14, 18, alpha(0.85)),
+                        0.9,
+                    );
+                }
+            }
+
+            // 4. Tapered glowing RPM needle (from center hub rim to outer arc)
+            if t.has_rpm {
+                let (sin, cos) = a_cur.sin_cos();
+                let (nx, ny) = (-sin, cos); // perpendicular normal
+                let r_base = r_hub + 2.0;
+                let r_tip = r_outer + 2.5;
+                let w_base = 2.4;
+                let w_tip = 0.7;
+
+                let needle_quad = |dx: f32, dy: f32, inflate: f32| {
+                    let wb = w_base + inflate;
+                    let wt = w_tip + inflate * 0.5;
+                    vec![
+                        pos2(center.x + cos * r_base + nx * wb + dx, center.y + sin * r_base + ny * wb + dy),
+                        pos2(center.x + cos * r_tip + nx * wt + dx, center.y + sin * r_tip + ny * wt + dy),
+                        pos2(center.x + cos * r_tip - nx * wt + dx, center.y + sin * r_tip - ny * wt + dy),
+                        pos2(center.x + cos * r_base - nx * wb + dx, center.y + sin * r_base - ny * wb + dy),
+                    ]
+                };
+                // Dark drop shadow / outline
+                p.add(egui::Shape::convex_polygon(needle_quad(0.0, 1.5, 0.9), rgba_f(10, 12, 16, alpha(0.85)), Stroke::NONE));
+                // Needle body (bright white, tinted Vice Hot Pink glow on redline)
+                let needle_col = if redlining { hud_pastel_pink } else { hud_white };
+                p.add(egui::Shape::convex_polygon(needle_quad(0.0, 0.0, 0.0), needle_col, Stroke::NONE));
+            }
+
+            // 5. Curved Throttle (right, Vice Mint) & Brake (left, Vice Hot Pink)
+            //    micro-arcs hugging the center gear medallion (like the game's
+            //    circular wallet progress ring in the top-right HUD!).
+            let r_pedal_arc = r_hub + 5.5;
+            // Right arc: bottom-right (62°) up to top-right (-62°) for Throttle
+            let thr_a0 = 58.0_f32.to_radians();
+            let thr_a1 = -58.0_f32.to_radians();
+            paint_arc_stroke(p, center, r_pedal_arc, thr_a1, thr_a0, 18, Stroke::new(2.5_f32, rgba_f(34, 36, 44, alpha(0.55))));
+            if t.throttle > 0.01 {
+                let a_fill = thr_a0 + (thr_a1 - thr_a0) * t.throttle.clamp(0.0, 1.0);
+                paint_arc_stroke(p, center, r_pedal_arc, a_fill, thr_a0, 18, Stroke::new(2.8_f32, hud_mint));
+            }
+            // Left arc: bottom-left (122°) up to top-left (238°) for Brake
+            let brk_a0 = 122.0_f32.to_radians();
+            let brk_a1 = 238.0_f32.to_radians();
+            paint_arc_stroke(p, center, r_pedal_arc, brk_a0, brk_a1, 18, Stroke::new(2.5_f32, rgba_f(34, 36, 44, alpha(0.55))));
+            if t.brake > 0.01 {
+                let a_fill = brk_a0 + (brk_a1 - brk_a0) * t.brake.clamp(0.0, 1.0);
+                paint_arc_stroke(p, center, r_pedal_arc, brk_a0, a_fill, 18, Stroke::new(2.8_f32, hud_hot_pink));
+            }
+
+            // 6. Center Circular Gear Medallion (matched directly to the game's
+            //    circular HUD medallions + Forza glowing center gear ring).
+            let gear_ring_col = if reversing || redlining {
+                hud_hot_pink
+            } else if shift_warn {
+                hud_pastel_pink
+            } else {
+                hud_mint
+            };
+            // Subtle outer halo glow
+            p.circle_filled(center, r_hub + 2.5, rgba_f(14, 16, 22, alpha(0.85)));
+            // Medallion charcoal disc with dark border
+            p.circle_filled(center, r_hub, hud_medallion);
+            p.circle_stroke(center, r_hub, Stroke::new(2.0_f32, hud_outline));
+            // Inner glowing colored ring
+            p.circle_stroke(center, r_hub - 4.0, Stroke::new(2.0_f32, gear_ring_col));
+
+            let gear_text = if t.has_gear {
+                match t.gear {
+                    -1 => "R".to_owned(),
+                    0 => "N".to_owned(),
+                    g => g.to_string(),
+                }
+            } else if reversing {
+                "R".to_owned()
+            } else {
+                "D".to_owned()
+            };
+            let gear_text_col = if t.has_gear && t.gear == 0 { hud_muted } else { gear_ring_col };
+            draw_outlined_text(
+                p,
+                center + vec2(0.0, 0.5),
+                Align2::CENTER_CENTER,
+                &gear_text,
+                FontId::proportional(21.0),
+                gear_text_col,
+                hud_outline,
+                1.2,
+            );
+
+            // 7. Compact status badges tucked cleanly inside the left side of the
+            //    dial (inspired by Forza's ABS/TCR indicators: HB & BRK).
+            let draw_badge = |pos: Pos2, label: &str, active: bool, active_col: Color32| {
+                let b_rect = Rect::from_center_size(pos, vec2(24.0, 12.5));
+                let fill = if active {
+                    active_col.gamma_multiply(0.28)
+                } else {
+                    rgba_f(22, 24, 30, alpha(0.52))
+                };
+                let stroke_col = if active { active_col } else { rgba_f(160, 168, 182, alpha(0.32)) };
+                let text_col = if active { active_col } else { rgba_f(168, 176, 190, alpha(0.42)) };
+                p.rect_filled(b_rect, 3.0, fill);
+                p.rect_stroke(b_rect, 3.0, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+                p.text(b_rect.center(), Align2::CENTER_CENTER, label, FontId::monospace(8.0), text_col);
+            };
+            draw_badge(center + vec2(-42.5, -7.5), "HB", t.handbrake, hud_hot_pink);
+            draw_badge(center + vec2(-42.5, 8.5), "BRK", t.brake > 0.05, hud_pastel_pink);
+
+            // 8. Big Bold Digital Speed Readout in the open bottom-right cutout
+            //    (Forza 3-digit layout with muted leading zeroes + GTA VI bold
+            //    black-outlined white numerals).
+            let unit_pos = pos2(rect.max.x - 10.0, center.y + 12.0);
+            let unit_label = if reversing { format!("REV · {unit}") } else { unit.to_owned() };
+            draw_outlined_text(
+                p,
+                unit_pos,
+                Align2::RIGHT_CENTER,
+                &unit_label,
+                FontId::proportional(11.5),
+                if reversing { hud_hot_pink } else { hud_muted },
+                hud_outline,
+                1.0,
+            );
+
+            // Render 3 fixed-width monospace slots right-aligned so digits never jump
+            let d0 = (speed_disp / 100) % 10;
+            let d1 = (speed_disp / 10) % 10;
+            let d2 = speed_disp % 10;
+            let digits = [
+                (d0, speed_disp >= 100),
+                (d1, speed_disp >= 10),
+                (d2, true),
+            ];
+            let digit_font = FontId::monospace(44.0);
+            let digit_step = 28.0;
+            let base_x = rect.max.x - 22.0;
+            let speed_y = center.y + 49.0;
+            for (i, (val, active)) in digits.into_iter().enumerate() {
+                let x = base_x - (2 - i) as f32 * digit_step;
+                let col = if active { hud_white } else { hud_white_dim };
+                let out = if active { hud_outline } else { rgba_f(14, 16, 22, alpha(0.42)) };
+                draw_outlined_text(
+                    p,
+                    pos2(x, speed_y),
+                    Align2::CENTER_CENTER,
+                    &val.to_string(),
+                    digit_font.clone(),
+                    col,
+                    out,
+                    1.8,
+                );
+            }
+
+            // 9. Game-HUD-style bordered Vehicle Health bar tucked cleanly below
+            //    the bottom-left of the dial (exact pastel-pink + white pip +
+            //    dark border style matching the top-left player health bar!).
+            let hp_rect = Rect::from_min_size(pos2(rect.min.x + 16.0, rect.max.y - 16.0), vec2(74.0, 7.5));
+            let hp_frac = t.health_frac.clamp(0.0, 1.0);
+            let hp_fill_col = if hp_frac >= 0.35 { hud_pastel_pink } else { hud_hot_pink };
+            // Background track
+            p.rect_filled(hp_rect, 1.0, rgba_f(92, 72, 84, alpha(0.72)));
+            let fill_w = hp_rect.width() * hp_frac;
+            if fill_w > 1.0 {
+                p.rect_filled(Rect::from_min_size(hp_rect.min, vec2(fill_w, hp_rect.height())), 1.0, hp_fill_col);
+                // Crisp vertical white edge pip matching the in-game health bar
+                if hp_frac < 0.995 {
+                    let pip_x = hp_rect.min.x + fill_w;
+                    p.line_segment(
+                        [pos2(pip_x, hp_rect.min.y), pos2(pip_x, hp_rect.max.y)],
+                        Stroke::new(1.5_f32, hud_white),
+                    );
+                }
+            }
+            p.rect_stroke(hp_rect, 1.0, Stroke::new(1.6_f32, hud_outline), StrokeKind::Outside);
+
+            // Subtle RPM digital micro-readout right above the health bar when engine has RPM
+            if t.has_rpm {
+                let rpm_label = format!("{} RPM", t.rpm.round() as u32);
+                let rpm_col = if redlining { hud_hot_pink } else { hud_muted };
+                draw_outlined_text(
+                    p,
+                    pos2(hp_rect.min.x, hp_rect.min.y - 4.0),
+                    Align2::LEFT_BOTTOM,
+                    &rpm_label,
+                    FontId::monospace(9.5),
+                    rpm_col,
+                    hud_outline,
+                    0.9,
+                );
+            }
+
+            // Subtle mint accent pip at top of center ring when engine is off
+            if t.has_rpm && !t.engine_on {
+                draw_outlined_text(
+                    p,
+                    center + vec2(0.0, -r_hub - 12.0),
+                    Align2::CENTER_CENTER,
+                    "ENGINE OFF",
+                    FontId::monospace(8.5),
+                    hud_mint_soft,
+                    hud_outline,
+                    0.8,
+                );
+            }
+        });
+}
+
 /// The frame recording's mark in the upper right corner (diagnostics builds).
 pub(crate) fn rec_mark(ctx: &egui::Context, text: &str) {
     egui::Area::new(egui::Id::new("victory recording"))
@@ -1342,7 +1786,7 @@ fn entry_row(
         }
         Kind::Number { value, min, max, decimals, unit } => {
             let mut v = value.get();
-            let formatted = if e.name() == "VICTORY_HUD_OPACITY" {
+            let formatted = if matches!(e.name(), "VICTORY_HUD_OPACITY" | "VICTORY_MENU_OPACITY") {
                 format!("{:.0}%", v * 100.0)
             } else if unit.is_empty() {
                 format!("{v:.decimals$}")
@@ -1915,10 +2359,133 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
     entry_row_by_name(ui, state, "VICTORY_HUD_CPU_RAM", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_HUD_DEV", Some(("Submit ms & Late command lists", DIM)), inspector);
 
+    section_label(ui, "Vehicle Speedometer");
+
+    let mut speedo_on = super::speedo_enabled();
+    let speedo_active = glass_row(
+        ui,
+        state,
+        "overlay.vehicle_speedo",
+        "Show Vehicle Speedometer",
+        Some(("Bottom-right RPM, speed, gear & pedals · Only shown in vehicles", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        speedo_on,
+        |ui| {
+            if vice_toggle(ui, &mut speedo_on).changed() {
+                super::set_speedo(speedo_on);
+            }
+        },
+    );
+    if speedo_active {
+        *inspector = InspectorInfo {
+            title: "Vehicle Speedometer HUD".to_owned(),
+            body: "Displays a live automotive telemetry cluster in the bottom-right corner with speed, real RPM tachometer, gear indicator, throttle/brake/steering bars, handbrake status, vehicle health, and model name. Off by default and automatically hidden whenever you are on foot.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let speedo_metric = super::speedo_metric();
+    let unit_active = glass_row(
+        ui,
+        state,
+        "overlay.vehicle_speedo_unit",
+        "Speedometer units",
+        Some(("Switch between miles per hour and kilometers per hour", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        speedo_metric,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui.selectable_label(!speedo_metric, RichText::new("MPH").size(11.0).strong()).clicked() {
+                    super::set_speedo_metric(false);
+                }
+                if ui.selectable_label(speedo_metric, RichText::new("KM/H").size(11.0).strong()).clicked() {
+                    super::set_speedo_metric(true);
+                }
+            });
+        },
+    );
+    if unit_active {
+        *inspector = InspectorInfo {
+            title: "Speedometer Units".to_owned(),
+            body: "Choose whether the bottom-right vehicle speedometer displays speed in MPH or KM/H. Saved in overlay.txt.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    section_label(ui, "F1 Menu Layout");
+
+    let cur_layout = crate::live::menu_layout();
+    let layout_active = glass_row(
+        ui,
+        state,
+        "overlay.menu_layout",
+        "Menu position",
+        Some(("Left drawer, Right drawer, or movable Floating window", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur_layout != MenuLayout::Left,
+        |ui| {
+            egui::ComboBox::from_id_salt("victory menu layout")
+                .selected_text(RichText::new(cur_layout.label()).size(11.5).strong().color(TEXT))
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    for mode in MenuLayout::ALL {
+                        if ui.selectable_label(cur_layout == mode, mode.label()).clicked() {
+                            crate::live::set_menu_layout(mode);
+                        }
+                    }
+                });
+        },
+    );
+    if layout_active {
+        *inspector = InspectorInfo {
+            title: "F1 Menu Position".to_owned(),
+            body: "Dock the F1 menu on the Left or Right side (drag the inner edge to resize), or switch to Floating Window to drag it anywhere by its header bar and resize from any edge or bottom-right corner.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    entry_row_by_name(ui, state, "VICTORY_MENU_WIDTH", Some(("Or drag the menu edge directly", DIM)), inspector);
+    if cur_layout == MenuLayout::Floating {
+        entry_row_by_name(ui, state, "VICTORY_MENU_HEIGHT", Some(("Or drag the bottom edge or corner", DIM)), inspector);
+    }
+    entry_row_by_name(ui, state, "VICTORY_MENU_OPACITY", None, inspector);
+
+    let reset_active = glass_row(
+        ui,
+        state,
+        "overlay.menu_reset",
+        "Window placement",
+        Some((
+            if cur_layout == MenuLayout::Floating {
+                "Drag header to move · Drag edges or corner to resize"
+            } else {
+                "Switch to Floating Window to drag anywhere on screen"
+            },
+            DIM,
+        )),
+        None,
+        false,
+        |ui| {
+            if chip_button(ui, "Reset Size", false, true).clicked() {
+                crate::live::reset_menu_window();
+            }
+            if cur_layout == MenuLayout::Floating && chip_button(ui, "Center", false, true).clicked() {
+                crate::live::save_menu_pos(0.5, 0.5);
+            }
+        },
+    );
+    if reset_active {
+        *inspector = InspectorInfo {
+            title: "F1 Window Placement".to_owned(),
+            body: "Re-centers the floating F1 window on screen or resets its width, height, and opacity back to defaults.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
     section_label(ui, "Interface & Extra Tabs");
-    entry_row_by_name(ui, state, "VICTORY_STARTUP_CARD", None, inspector);
-    entry_row_by_name(ui, state, "VICTORY_MENU_PASSTHROUGH", Some(("Keep controlling the game while F1 drawer is open", DIM)), inspector);
-    entry_row_by_name(ui, state, "VICTORY_CHEATS", Some(("Adds Cheats tab to F1 drawer", DIM)), inspector);
+    entry_row_by_name(ui, state, "VICTORY_MENU_PASSTHROUGH", Some(("Keep controlling the game while F1 menu is open", DIM)), inspector);
+    entry_row_by_name(ui, state, "VICTORY_CHEATS", Some(("Adds Cheats tab to F1 menu", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_DEV_MODE", Some(("Adds Dev & Tunables tabs (telemetry, tools & live tunables)", DIM)), inspector);
 }
 
@@ -3775,18 +4342,81 @@ fn dev_tab(
 }
 
 // ============================================================================
-// F1 Floating Left Side Drawer (Layout 1 · Vice Glass)
+// F1 Customizable Menu (Left / Right Side Drawer & Movable Floating Window)
 // ============================================================================
 
-/// The Vice Glass floating left side-drawer F1 menu; keeps the live game scene
-/// visible on the right. Returns false once closed by its Close button.
+const MENU_MARGIN: f32 = 14.0;
+const MENU_MIN_W: f32 = 440.0;
+const MENU_MAX_W: f32 = 920.0;
+const MENU_MIN_H: f32 = 380.0;
+const MENU_MAX_H: f32 = 1000.0;
+
+/// Computes the current F1 menu rectangle inside `screen` for `layout`.
+fn compute_menu_rect(screen: Rect, layout: MenuLayout) -> Rect {
+    let max_w = (screen.width() - 2.0 * MENU_MARGIN).max(320.0);
+    let max_h = (screen.height() - 2.0 * MENU_MARGIN).max(300.0);
+    let w = crate::live::MENU_WIDTH.get().clamp(MENU_MIN_W, MENU_MAX_W).min(max_w);
+    match layout {
+        MenuLayout::Left => Rect::from_min_size(pos2(screen.left() + MENU_MARGIN, screen.top() + MENU_MARGIN), vec2(w, max_h)),
+        MenuLayout::Right => Rect::from_min_size(pos2(screen.right() - MENU_MARGIN - w, screen.top() + MENU_MARGIN), vec2(w, max_h)),
+        MenuLayout::Floating => {
+            let h = crate::live::MENU_HEIGHT.get().clamp(MENU_MIN_H, MENU_MAX_H).min(max_h);
+            let travel_x = (max_w - w).max(0.0);
+            let travel_y = (max_h - h).max(0.0);
+            let nx = crate::live::MENU_POS_X.get().clamp(0.0, 1.0);
+            let ny = crate::live::MENU_POS_Y.get().clamp(0.0, 1.0);
+            let pos = pos2(screen.left() + MENU_MARGIN + travel_x * nx, screen.top() + MENU_MARGIN + travel_y * ny);
+            Rect::from_min_size(pos, vec2(w, h))
+        }
+    }
+}
+
+/// Converts a top-left logical position `(x, y)` for a floating window of size `(w, h)`
+/// back into normalized `(0..=1, 0..=1)` travel fractions inside `screen`.
+fn floating_pos_to_norm(screen: Rect, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+    let max_w = (screen.width() - 2.0 * MENU_MARGIN).max(320.0);
+    let max_h = (screen.height() - 2.0 * MENU_MARGIN).max(300.0);
+    let travel_x = (max_w - w).max(0.0);
+    let travel_y = (max_h - h).max(0.0);
+    let nx = if travel_x > 0.5 {
+        ((x - (screen.left() + MENU_MARGIN)) / travel_x).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let ny = if travel_y > 0.5 {
+        ((y - (screen.top() + MENU_MARGIN)) / travel_y).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (nx, ny)
+}
+
+/// Paints a crisp 6-dot vector drag handle (avoids font glyph fallbacks).
+fn paint_drag_grip(ui: &mut egui::Ui, hovered: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+    let col = if hovered { ROSE_TEXT } else { FAINT };
+    let p = ui.painter();
+    for row in 0..3 {
+        for col_i in 0..2 {
+            let dot = Rect::from_min_size(
+                pos2(rect.left() + 1.5 + col_i as f32 * 4.0, rect.top() + 2.0 + row as f32 * 4.0),
+                vec2(2.0, 2.0),
+            );
+            p.rect_filled(dot, 0.0, col);
+        }
+    }
+}
+
+/// Customizable Tactical Slate F1 menu: supports Left/Right docked side drawers
+/// (with draggable inner edge resize) and a freely movable/resizable Floating Window.
+/// Returns false once closed by its Close button.
 pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, ambient_on: bool, actions: &mut Vec<Action>) -> bool {
     let mut open = true;
     let screen = ctx.content_rect();
-    let margin = 14.0;
-    let drawer_w = (screen.width() * 0.46).clamp(560.0, 680.0).min((screen.width() - 2.0 * margin).max(320.0));
-    let drawer_h = (screen.height() - 2.0 * margin).max(300.0);
-    let drawer_rect = Rect::from_min_size(pos2(screen.left() + margin, screen.top() + margin), vec2(drawer_w, drawer_h));
+    let layout = crate::live::menu_layout();
+    let drawer_rect = compute_menu_rect(screen, layout);
+    let menu_opacity = crate::live::MENU_OPACITY.get().clamp(0.50, 1.0);
+    let drawer_bg = rgba_f(11, 12, 15, menu_opacity);
 
     let shown: Vec<_> = shown_tabs().collect();
     if !shown.iter().any(|(t, _)| *t == state.tab) {
@@ -3820,19 +4450,52 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
             ui.set_min_size(drawer_rect.size());
             ui.set_max_size(drawer_rect.size());
 
-            // Tactical Slate matte obsidian drawer surface + 2px top amber rule.
+            // Tactical Slate matte obsidian surface + 2px top amber rule.
             let p = ui.painter();
-            p.rect(drawer_rect, 2.0, DRAWER_BG, Stroke::new(1.0f32, BORDER_GLASS), StrokeKind::Inside);
+            p.rect(drawer_rect, 2.0, drawer_bg, Stroke::new(1.0f32, BORDER_GLASS), StrokeKind::Inside);
             p.rect_filled(Rect::from_min_size(drawer_rect.left_top(), vec2(drawer_rect.width(), 2.0)), 0.0, ROSE);
+
+            // Floating window: sense header-bar drag underneath header controls so clicking
+            // Move / Dock buttons still works cleanly while dragging anywhere else on the header moves it.
+            let mut header_drag_hovered = false;
+            if layout == MenuLayout::Floating {
+                let drag_rect = Rect::from_min_size(drawer_rect.min, vec2(drawer_rect.width(), 38.0));
+                let drag_resp = ui.interact(drag_rect, egui::Id::new("victory menu drag"), Sense::drag());
+                header_drag_hovered = drag_resp.hovered() || drag_resp.dragged();
+                if drag_resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let delta = drag_resp.drag_delta();
+                    if delta != egui::Vec2::ZERO {
+                        let (nx, ny) = floating_pos_to_norm(
+                            screen,
+                            drawer_rect.left() + delta.x,
+                            drawer_rect.top() + delta.y,
+                            drawer_rect.width(),
+                            drawer_rect.height(),
+                        );
+                        crate::live::MENU_POS_X.store(nx);
+                        crate::live::MENU_POS_Y.store(ny);
+                    }
+                } else if drag_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if drag_resp.drag_stopped() {
+                    crate::live::save_menu_pos(crate::live::MENU_POS_X.get(), crate::live::MENU_POS_Y.get());
+                }
+            }
 
             let inner = drawer_rect.shrink2(vec2(14.0, 12.0));
             let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
             body_ui.set_clip_rect(drawer_rect.intersect(ui.clip_rect()));
             body_ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
 
-            // 1. Compact Header: 3px amber mark + ReVIctory brand + live FPS/VRAM readout.
+            // 1. Compact Header: optional drag grip + 3px amber mark + ReVIctory brand + Move & Layout toggles + FPS/VRAM.
             body_ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
+                if layout == MenuLayout::Floating {
+                    paint_drag_grip(ui, header_drag_hovered);
+                    ui.add_space(4.0);
+                }
                 let (mark, _) = ui.allocate_exact_size(vec2(3.0, 14.0), Sense::hover());
                 ui.painter().rect_filled(mark, 0.0, ROSE);
                 ui.add_space(7.0);
@@ -3852,15 +4515,26 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                     crate::live::menu_passthrough_changed();
                     super::feed::set_menu_open(super::overlay_active());
                 }
+                ui.add_space(4.0);
+                if chip_button(ui, layout.short_label(), layout == MenuLayout::Floating, true)
+                    .on_hover_text("Cycle menu layout: Left Side Drawer → Right Side Drawer → Floating Window")
+                    .clicked()
+                {
+                    crate::live::set_menu_layout(layout.next());
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    if let Some((used, budget)) = stats.vram_local {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if inner.width() >= 530.0
+                        && let Some((used, budget)) = stats.vram_local
+                    {
                         let pct = used as f64 * 100.0 / budget.max(1) as f64;
                         let col = share_color(pct, crate::vram::warn_percent() as f64, 100.0);
                         ui.label(RichText::new(format!("{:.1}G VRAM", gib(used))).size(10.5).monospace().color(col));
                     }
-                    ui.label(RichText::new(format!("{:.1} ms", stats.frame_ms)).size(10.5).monospace().color(DIM));
+                    if inner.width() >= 460.0 {
+                        ui.label(RichText::new(format!("{:.1} ms", stats.frame_ms)).size(10.5).monospace().color(DIM));
+                    }
                     let (fps, _) = shown_rate(stats);
                     ui.label(RichText::new(format!("{fps:.0} FPS")).size(11.5).strong().monospace().color(fps_color(fps)));
                 });
@@ -4031,6 +4705,171 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                     });
                 }
             });
+
+            // 6. Direct edge & corner resize handles (docked inner edge + floating edges/corner).
+            let max_w = (screen.width() - 2.0 * MENU_MARGIN).max(320.0);
+            let max_h = (screen.height() - 2.0 * MENU_MARGIN).max(300.0);
+            let edge = 7.0;
+            match layout {
+                MenuLayout::Left => {
+                    let r_rect = Rect::from_min_max(
+                        pos2(drawer_rect.right() - edge, drawer_rect.top() + 2.0),
+                        pos2(drawer_rect.right() + 2.0, drawer_rect.bottom()),
+                    );
+                    let resp = ui.interact(r_rect, egui::Id::new("victory menu resize r"), Sense::drag());
+                    if resp.hovered() || resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        ui.painter().line_segment(
+                            [pos2(drawer_rect.right() - 1.0, drawer_rect.top() + 2.0), pos2(drawer_rect.right() - 1.0, drawer_rect.bottom())],
+                            Stroke::new(2.0f32, ROSE),
+                        );
+                    }
+                    if resp.dragged() {
+                        let next_w = (drawer_rect.width() + resp.drag_delta().x).clamp(MENU_MIN_W, MENU_MAX_W).min(max_w);
+                        crate::live::MENU_WIDTH.store(next_w);
+                    }
+                    if resp.drag_stopped() {
+                        crate::live::menu_width_changed();
+                    }
+                }
+                MenuLayout::Right => {
+                    let l_rect = Rect::from_min_max(
+                        pos2(drawer_rect.left() - 2.0, drawer_rect.top() + 2.0),
+                        pos2(drawer_rect.left() + edge, drawer_rect.bottom()),
+                    );
+                    let resp = ui.interact(l_rect, egui::Id::new("victory menu resize l"), Sense::drag());
+                    if resp.hovered() || resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        ui.painter().line_segment(
+                            [pos2(drawer_rect.left() + 1.0, drawer_rect.top() + 2.0), pos2(drawer_rect.left() + 1.0, drawer_rect.bottom())],
+                            Stroke::new(2.0f32, ROSE),
+                        );
+                    }
+                    if resp.dragged() {
+                        let next_w = (drawer_rect.width() - resp.drag_delta().x).clamp(MENU_MIN_W, MENU_MAX_W).min(max_w);
+                        crate::live::MENU_WIDTH.store(next_w);
+                    }
+                    if resp.drag_stopped() {
+                        crate::live::menu_width_changed();
+                    }
+                }
+                MenuLayout::Floating => {
+                    // Right edge (keeps left anchored).
+                    let r_rect = Rect::from_min_max(
+                        pos2(drawer_rect.right() - edge, drawer_rect.top() + 38.0),
+                        pos2(drawer_rect.right() + 2.0, drawer_rect.bottom() - 16.0),
+                    );
+                    let r_resp = ui.interact(r_rect, egui::Id::new("victory menu float resize r"), Sense::drag());
+                    if r_resp.hovered() || r_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        ui.painter().line_segment(
+                            [pos2(drawer_rect.right() - 1.0, drawer_rect.top() + 2.0), pos2(drawer_rect.right() - 1.0, drawer_rect.bottom())],
+                            Stroke::new(2.0f32, ROSE),
+                        );
+                    }
+                    if r_resp.dragged() {
+                        let next_w = (drawer_rect.width() + r_resp.drag_delta().x).clamp(MENU_MIN_W, MENU_MAX_W).min(max_w);
+                        let (nx, ny) = floating_pos_to_norm(screen, drawer_rect.left(), drawer_rect.top(), next_w, drawer_rect.height());
+                        crate::live::MENU_WIDTH.store(next_w);
+                        crate::live::MENU_POS_X.store(nx);
+                        crate::live::MENU_POS_Y.store(ny);
+                    }
+                    if r_resp.drag_stopped() {
+                        crate::live::menu_width_changed();
+                        crate::live::save_menu_pos(crate::live::MENU_POS_X.get(), crate::live::MENU_POS_Y.get());
+                    }
+
+                    // Left edge (keeps right anchored).
+                    let l_rect = Rect::from_min_max(
+                        pos2(drawer_rect.left() - 2.0, drawer_rect.top() + 38.0),
+                        pos2(drawer_rect.left() + edge, drawer_rect.bottom() - 16.0),
+                    );
+                    let l_resp = ui.interact(l_rect, egui::Id::new("victory menu float resize l"), Sense::drag());
+                    if l_resp.hovered() || l_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        ui.painter().line_segment(
+                            [pos2(drawer_rect.left() + 1.0, drawer_rect.top() + 2.0), pos2(drawer_rect.left() + 1.0, drawer_rect.bottom())],
+                            Stroke::new(2.0f32, ROSE),
+                        );
+                    }
+                    if l_resp.dragged() {
+                        let old_right = drawer_rect.right();
+                        let next_w = (drawer_rect.width() - l_resp.drag_delta().x).clamp(MENU_MIN_W, MENU_MAX_W).min(max_w);
+                        let new_left = old_right - next_w;
+                        let (nx, ny) = floating_pos_to_norm(screen, new_left, drawer_rect.top(), next_w, drawer_rect.height());
+                        crate::live::MENU_WIDTH.store(next_w);
+                        crate::live::MENU_POS_X.store(nx);
+                        crate::live::MENU_POS_Y.store(ny);
+                    }
+                    if l_resp.drag_stopped() {
+                        crate::live::menu_width_changed();
+                        crate::live::save_menu_pos(crate::live::MENU_POS_X.get(), crate::live::MENU_POS_Y.get());
+                    }
+
+                    // Bottom edge (keeps top anchored).
+                    let b_rect = Rect::from_min_max(
+                        pos2(drawer_rect.left() + 8.0, drawer_rect.bottom() - edge),
+                        pos2(drawer_rect.right() - 16.0, drawer_rect.bottom() + 2.0),
+                    );
+                    let b_resp = ui.interact(b_rect, egui::Id::new("victory menu float resize b"), Sense::drag());
+                    if b_resp.hovered() || b_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        ui.painter().line_segment(
+                            [pos2(drawer_rect.left(), drawer_rect.bottom() - 1.0), pos2(drawer_rect.right(), drawer_rect.bottom() - 1.0)],
+                            Stroke::new(2.0f32, ROSE),
+                        );
+                    }
+                    if b_resp.dragged() {
+                        let next_h = (drawer_rect.height() + b_resp.drag_delta().y).clamp(MENU_MIN_H, MENU_MAX_H).min(max_h);
+                        let (nx, ny) = floating_pos_to_norm(screen, drawer_rect.left(), drawer_rect.top(), drawer_rect.width(), next_h);
+                        crate::live::MENU_HEIGHT.store(next_h);
+                        crate::live::MENU_POS_X.store(nx);
+                        crate::live::MENU_POS_Y.store(ny);
+                    }
+                    if b_resp.drag_stopped() {
+                        crate::live::menu_height_changed();
+                        crate::live::save_menu_pos(crate::live::MENU_POS_X.get(), crate::live::MENU_POS_Y.get());
+                    }
+
+                    // Bottom-right diagonal corner resize grip (keeps top-left anchored).
+                    let c_rect = Rect::from_min_max(
+                        pos2(drawer_rect.right() - 16.0, drawer_rect.bottom() - 16.0),
+                        pos2(drawer_rect.right() + 2.0, drawer_rect.bottom() + 2.0),
+                    );
+                    let c_resp = ui.interact(c_rect, egui::Id::new("victory menu float resize br"), Sense::drag());
+                    let grip_col = if c_resp.hovered() || c_resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                        ROSE
+                    } else {
+                        BORDER_HOVER
+                    };
+                    let gp = ui.painter();
+                    for offset in [4.0, 8.0, 12.0] {
+                        gp.line_segment(
+                            [
+                                pos2(drawer_rect.right() - offset, drawer_rect.bottom() - 2.0),
+                                pos2(drawer_rect.right() - 2.0, drawer_rect.bottom() - offset),
+                            ],
+                            Stroke::new(1.25f32, grip_col),
+                        );
+                    }
+                    if c_resp.dragged() {
+                        let d = c_resp.drag_delta();
+                        let next_w = (drawer_rect.width() + d.x).clamp(MENU_MIN_W, MENU_MAX_W).min(max_w);
+                        let next_h = (drawer_rect.height() + d.y).clamp(MENU_MIN_H, MENU_MAX_H).min(max_h);
+                        let (nx, ny) = floating_pos_to_norm(screen, drawer_rect.left(), drawer_rect.top(), next_w, next_h);
+                        crate::live::MENU_WIDTH.store(next_w);
+                        crate::live::MENU_HEIGHT.store(next_h);
+                        crate::live::MENU_POS_X.store(nx);
+                        crate::live::MENU_POS_Y.store(ny);
+                    }
+                    if c_resp.drag_stopped() {
+                        crate::live::menu_width_changed();
+                        crate::live::menu_height_changed();
+                        crate::live::save_menu_pos(crate::live::MENU_POS_X.get(), crate::live::MENU_POS_Y.get());
+                    }
+                }
+            }
         });
     let _ = &mut open;
     open
@@ -4038,145 +4877,6 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
 
 fn ui_key(ctx: &egui::Context, key: Key) -> bool {
     ctx.input(|i| i.key_pressed(key))
-}
-
-// ============================================================================
-// Startup Progress Card (matched to Vice Glass)
-// ============================================================================
-
-/// What the startup card says: from the first present until the title
-/// draws its world (`host/panel.rs` decides when).
-#[derive(Clone, Default, Debug)]
-pub(crate) struct Startup {
-    /// Seconds since the process began.
-    pub(crate) elapsed: f32,
-    /// Shaders found in the cache and translated, and how many a second
-    /// became ready lately.
-    pub(crate) shaders: (u64, u64),
-    pub(crate) shaders_per_s: f64,
-    /// Title pipelines started early, and how many the early list names.
-    pub(crate) early: (u64, u64),
-    /// Host pipelines made or loaded, those still being made, and those
-    /// compiled afresh (not from a cache).
-    pub(crate) pipelines_ready: u64,
-    pub(crate) making: u64,
-    pub(crate) compiled: u64,
-    /// Bytes the title's DirectStorage reads delivered, and lately a second.
-    pub(crate) data: u64,
-    pub(crate) data_per_s: f64,
-    /// Draws in the title's frames lately.
-    pub(crate) draws: u64,
-    /// 1 shown; down to 0 as it goes.
-    pub(crate) opacity: f32,
-}
-
-/// The step the start is at, and its progress (0..1) where a total is known.
-pub(crate) fn startup_step(s: &Startup) -> (String, Option<f32>) {
-    let mb = |b: f64| b / 1e6;
-    let pipelines_total = s.pipelines_ready + s.making;
-    if s.making > 16 || (s.making > 0 && s.compiled > 0) {
-        let progress = (pipelines_total > 0).then(|| s.pipelines_ready as f32 / pipelines_total as f32);
-        return (format!("Compiling pipelines: {} left", s.making), progress);
-    }
-    if s.shaders_per_s > 20.0 {
-        let (hits, translated) = s.shaders;
-        let progress = (s.early.1 > 0).then(|| (s.pipelines_ready as f32 / s.early.1 as f32).min(1.0));
-        let text = if s.early.1 > 0 {
-            format!("Preparing shaders: {} ready ({translated} translated) · pipelines {} of {}", hits + translated, s.pipelines_ready.min(s.early.1), s.early.1)
-        } else {
-            format!("Preparing shaders: {} ready ({translated} translated)", hits + translated)
-        };
-        return (text, progress);
-    }
-    if s.data_per_s > 1e6 {
-        return (format!("The game is loading its data: {:.0} MB read, {:.0} MB/s", mb(s.data as f64), mb(s.data_per_s)), None);
-    }
-    if s.elapsed < 1.5 && s.draws == 0 && s.shaders == (0, 0) {
-        return ("Starting the GPU".to_owned(), None);
-    }
-    if s.shaders == (0, 0) && s.pipelines_ready == 0 {
-        return ("Loading the pipeline cache".to_owned(), None);
-    }
-    ("The game is starting".to_owned(), None)
-}
-
-/// A line on the caches: warm, or a first start that takes long.
-pub(crate) fn startup_caches(s: &Startup) -> (&'static str, Color32) {
-    if s.shaders.1 > 64 || s.compiled > 32 {
-        ("First start or a new translator: shaders and pipelines are being made, this can take a few minutes.", AMBER)
-    } else if s.shaders.0 > 0 || s.pipelines_ready > 0 {
-        ("Caches warm: shaders and pipelines from earlier runs.", TEAL)
-    } else {
-        ("Reading the caches.", DIM)
-    }
-}
-
-/// The startup card, small, in the top right corner.
-pub(crate) fn startup_card(ctx: &egui::Context, s: &Startup) {
-    let time = ctx.input(|i| i.time) as f32;
-    egui::Area::new(egui::Id::new("victory startup"))
-        .anchor(Align2::RIGHT_TOP, vec2(-20.0, 20.0))
-        .interactable(false)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            ui.multiply_opacity(s.opacity.clamp(0.0, 1.0));
-            let resp = egui::Frame::new()
-                .fill(HUD_SCRIM_DARK)
-                .stroke(Stroke::new(1.0f32, BORDER_GLASS))
-                .corner_radius(2.0)
-                .inner_margin(Margin { left: 13, right: 12, top: 9, bottom: 9 })
-                .show(ui, |ui| {
-                    ui.set_width(300.0);
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label(RichText::new("STARTING RE").size(11.5).strong().monospace().color(TEXT));
-                        ui.label(RichText::new("VI").size(11.5).strong().monospace().color(ROSE));
-                        ui.label(RichText::new("CTORY").size(11.5).strong().monospace().color(TEXT));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let t = s.elapsed.max(0.0) as u32;
-                            ui.label(RichText::new(format!("{}:{:02}", t / 60, t % 60)).size(11.0).monospace().color(DIM));
-                        });
-                    });
-                    let (text, progress) = startup_step(s);
-                    ui.label(RichText::new(text).size(11.5).color(TEXT));
-                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(rect, 0.0, BORDER_SUBTLE);
-                    match progress {
-                        Some(done) => {
-                            let fill = Rect::from_min_size(rect.min, vec2(rect.width() * done.clamp(0.0, 1.0), rect.height()));
-                            if fill.width() >= 1.0 {
-                                p.rect_filled(fill, 0.0, ROSE);
-                            }
-                        }
-                        None => {
-                            let width = rect.width() * 0.3;
-                            let x = rect.left() - width + (time * 0.45).fract() * (rect.width() + width);
-                            let band = Rect::from_min_max(pos2(x.max(rect.left()), rect.top()), pos2((x + width).min(rect.right()), rect.bottom()));
-                            if band.width() >= 1.0 {
-                                gradient(p, band, ROSE.gamma_multiply(0.25), ROSE);
-                            }
-                        }
-                    }
-                    let (hits, translated) = s.shaders;
-                    ui.label(
-                        RichText::new(format!(
-                            "shaders {} · pipelines {} ready · data {:.1} GB read",
-                            hits + translated,
-                            s.pipelines_ready,
-                            s.data as f64 / 1e9
-                        ))
-                        .size(10.0)
-                        .monospace()
-                        .color(FAINT),
-                    );
-                    let (caches, color) = startup_caches(s);
-                    ui.label(RichText::new(caches).size(10.0).color(color));
-                })
-                .response;
-            ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height())), 0.0, ROSE);
-        });
 }
 
 #[cfg(test)]
@@ -4240,32 +4940,6 @@ pub(crate) mod tests {
         let lines = video_memory_lines(Some((17 << 30, 16 << 30)), Some(24 << 30), Some(1 << 29));
         assert_eq!(lines, ["17.0 of 16.0 GiB budget", "capacity 24.0 GiB · shared 0.5 GiB"]);
         assert_eq!(video_memory_lines(None, None, Some(0))[0], "N/A of N/A GiB budget");
-    }
-
-    #[test]
-    fn the_start_says_its_step() {
-        let mut s = Startup { elapsed: 0.5, ..Default::default() };
-        assert_eq!(startup_step(&s), ("Starting the GPU".to_owned(), None));
-        s.elapsed = 3.0;
-        assert_eq!(startup_step(&s).0, "Loading the pipeline cache");
-        s.shaders = (900, 4);
-        s.shaders_per_s = 500.0;
-        s.early = (3000, 4000);
-        s.pipelines_ready = 1000;
-        let (text, progress) = startup_step(&s);
-        assert_eq!(text, "Preparing shaders: 904 ready (4 translated) · pipelines 1000 of 4000");
-        assert_eq!(progress, Some(0.25));
-        s.making = 300;
-        s.compiled = 5;
-        assert_eq!(startup_step(&s), ("Compiling pipelines: 300 left".to_owned(), Some(1000.0 / 1300.0)));
-        s.making = 0;
-        s.shaders_per_s = 0.0;
-        s.data = 2_000_000_000;
-        s.data_per_s = 300e6;
-        assert_eq!(startup_step(&s), ("The game is loading its data: 2000 MB read, 300 MB/s".to_owned(), None));
-        assert_eq!(startup_caches(&s).1, TEAL);
-        s.shaders.1 = 2000;
-        assert_eq!(startup_caches(&s).1, AMBER);
     }
 
     #[test]
@@ -4358,6 +5032,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn menu_layouts_stay_within_screen_and_roundtrip_floating_pos() {
+        for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (3440.0, 1440.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            let left = compute_menu_rect(screen, MenuLayout::Left);
+            let right = compute_menu_rect(screen, MenuLayout::Right);
+            let float = compute_menu_rect(screen, MenuLayout::Floating);
+            assert!((left.left() - MENU_MARGIN).abs() < 1e-3);
+            assert!((right.right() - (w - MENU_MARGIN)).abs() < 1e-3);
+            assert!((left.width() - right.width()).abs() < 1e-3);
+            assert!(float.left() >= MENU_MARGIN - 0.5 && float.right() <= w - MENU_MARGIN + 0.5);
+            assert!(float.top() >= MENU_MARGIN - 0.5 && float.bottom() <= h - MENU_MARGIN + 0.5);
+            // Round-trip a dragged top-left coordinate cleanly inside bounds.
+            let target_x = MENU_MARGIN + 120.0;
+            let target_y = MENU_MARGIN + 40.0;
+            let (nx, ny) = floating_pos_to_norm(screen, target_x, target_y, float.width(), float.height());
+            assert!((0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny));
+        }
+    }
+
+    #[test]
     fn the_next_starts_fsr_choice_reads_back_with_defaults() {
         assert_eq!(fsr_next(None, None), ("off".to_owned(), "3".to_owned()));
         assert_eq!(fsr_next(Some("balanced"), Some("4")), ("balanced".to_owned(), "4".to_owned()));
@@ -4396,10 +5090,10 @@ pub(crate) mod tests {
             apply_style(&ctx);
             let mut state = MenuState::default();
             state.tab = Tab::Dev;
-            let margin = 14.0_f32;
-            let drawer_w = (w * 0.46_f32).clamp(560.0, 680.0).min((w - 2.0 * margin).max(320.0));
-            let min_x = margin;
-            let max_x = margin + drawer_w;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+            let drawer = compute_menu_rect(screen, crate::live::menu_layout());
+            let min_x = drawer.left();
+            let max_x = drawer.right();
 
             // Run 3 passes so ScrollArea content_size stabilizes across frames.
             let mut last = None;
