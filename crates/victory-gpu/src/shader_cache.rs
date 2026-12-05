@@ -483,6 +483,22 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_QUAD_GUARD=");
             bytes.extend_from_slice(mode.as_bytes());
         }
+        // Pixel colour output / image-store NaN scrubbing (`VICTORY_NAN_SCRUB`),
+        // only when enabled so existing caches keep their key.
+        if let Some(scrub) = victory_shader::emit::nan_scrub_key() {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=");
+            bytes.extend_from_slice(scrub.as_bytes());
+        }
+        // Pixel colour output HDR range clamping (`VICTORY_HDR_CLAMP`), only
+        // when enabled so existing caches keep their key.
+        if victory_shader::emit::hdr_clamp_on() {
+            bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=1");
+        }
+        // LDS bounds checking (`VICTORY_LDS_BOUNDS=0`), only when disabled so
+        // default cache keys stay unchanged while `=0` never collides.
+        if !victory_shader::emit::lds_bounds_on() {
+            bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0");
+        }
         // Per-instruction fast-math flags and Wave32 relaxation: only appended
         // when non-default so default cache keys stay unchanged and non-default
         // builds never collide with default entries.
@@ -509,6 +525,14 @@ fn build() -> [u8; 32] {
     }
     if victory_shader::emit::nvidia_mode() {
         hash.update(b"VICTORY_NVIDIA=4");
+    }
+    let hw_bvh = victory_shader::emit::host_hw_bvh_opcode();
+    if hw_bvh != 0 {
+        hash.update(b"VICTORY_HW_BVH=");
+        hash.update(&[hw_bvh]);
+        if !victory_shader::emit::bvh_va_cache_on() {
+            hash.update(b"VICTORY_BVH_VA_CACHE=0");
+        }
     }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());

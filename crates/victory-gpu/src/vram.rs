@@ -766,12 +766,13 @@ fn priority_on() -> bool {
 /// Textures given the high priority ([`keep_first`]), and those refused.
 static KEPT_FIRST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Makes `object` (a render target, depth or a texture the card writes) one
-/// of the last the system moves out of the card's memory when it has to
-/// (`ID3D12Device1::SetResidencyPriority`, high). Textures the title fills
+/// Makes `object` (a render target, depth, BVH arena heap/buffer, or texture
+/// the card writes) one of the last the system moves out of the card's memory
+/// when it has to (`ID3D12Device1::SetResidencyPriority`, high). Never call on
+/// placed or reserved resources or descriptor heaps. Textures the title fills
 /// stay at the normal priority: they can be read over the bus a while, and
 /// the policy lets them go first.
-pub(crate) fn keep_first(device: &ID3D12Device, object: &ID3D12Resource) {
+pub(crate) fn keep_first(device: &ID3D12Device, object: &impl Interface) {
     if !on() || !priority_on() {
         return;
     }

@@ -403,7 +403,7 @@ pub(super) enum Touch {
     /// The copy is given to shaders.
     Write(usize),
     /// Title memory is written.
-    #[allow(dead_code)]
+    #[cfg(test)]
     Title,
     Nothing,
     /// Another part of the submission begins.
@@ -429,6 +429,7 @@ pub(super) fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, u
                     span.2 = true;
                 }
             }
+            #[cfg(test)]
             Touch::Title => break,
             Touch::Nothing | Touch::Part => {}
         }
@@ -598,15 +599,6 @@ impl Batch {
     /// notes it refreshed).
     pub(super) fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
-    }
-
-    /// Before a step that writes title memory at an unknown range (`Step::Run`):
-    /// pending refreshes are done first, and textures are checked again after it.
-    pub(super) fn title_written(&mut self) {
-        self.flush();
-        self.ahead.clear();
-        self.textures.clear();
-        self.title_wrote_since_turn = true;
     }
 
     /// Before a step that writes title memory in `[dst, dst + len)` (`Step::Copy`,
@@ -884,7 +876,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Copy(..) if taken(list, i) => Touch::Nothing,
-                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
+                    Step::Copy(..) | Step::Placed(_) => break 'steps,
                     _ => Touch::Nothing,
                 });
             }

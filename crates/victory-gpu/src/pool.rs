@@ -221,7 +221,7 @@ pub(crate) const fn on() -> bool {
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
-/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
+/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 6;
 /// 0: none, and new blocks are used at once, as before).
 ///
 /// A page fault of lists already on the card, in a texture made the same

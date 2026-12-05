@@ -587,33 +587,25 @@ pub struct DlssDispatch {
 }
 
 /// Streamline API function pointers resolved from `sl.interposer.dll` + plugins.
-#[allow(dead_code)]
 struct Api {
     _module: usize,
-    _init: ffi::SlInit,
     shutdown: ffi::SlShutdown,
-    is_supported: ffi::SlIsFeatureSupported,
     evaluate: ffi::SlEvaluateFeature,
     set_tag_for_frame: Option<ffi::SlSetTagForFrame>,
     set_tag: Option<ffi::SlSetTag>,
     set_constants: ffi::SlSetConstants,
-    get_feature_version: Option<ffi::SlGetFeatureVersion>,
     upgrade_interface: ffi::SlUpgradeInterface,
     get_native_interface: Option<ffi::SlGetNativeInterface>,
-    get_feature_function: ffi::SlGetFeatureFunction,
     get_new_frame_token: ffi::SlGetNewFrameToken,
-    set_d3d_device: ffi::SlSetD3DDevice,
     dlss_set_options: Option<ffi::SlDlssSetOptions>,
     dlss_get_state: Option<ffi::SlDlssGetState>,
     dlssg_set_options: Option<ffi::SlDlssGSetOptions>,
     dlssg_get_state: Option<ffi::SlDlssGGetState>,
     reflex_set_options: Option<ffi::SlReflexSetOptions>,
-    reflex_sleep: Option<ffi::SlReflexSleep>,
     pcl_set_marker: Option<ffi::SlPclSetMarker>,
     dlss_supported: bool,
     dlssg_supported: bool,
     dlss_version: String,
-    dlssg_version: String,
 }
 
 // SAFETY: Streamline C entry points are process-wide symbols synchronized via `STATE`.
@@ -1124,7 +1116,6 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
         dlssg_set_options,
         dlssg_get_state,
         reflex_set_options,
-        reflex_sleep,
         pcl_set_marker,
     ) = unsafe {
         (
@@ -1142,9 +1133,6 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
                 .flatten(),
             dlssg_supported
                 .then(|| feature_fn::<ffi::SlReflexSetOptions>(get_feature_function, ffi::FEATURE_REFLEX, b"slReflexSetOptions\0"))
-                .flatten(),
-            dlssg_supported
-                .then(|| feature_fn::<ffi::SlReflexSleep>(get_feature_function, ffi::FEATURE_REFLEX, b"slReflexSleep\0"))
                 .flatten(),
             dlssg_supported
                 .then(|| feature_fn::<ffi::SlPclSetMarker>(get_feature_function, ffi::FEATURE_PCL, b"slPCLSetMarker\0"))
@@ -1189,30 +1177,23 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
 
     Some(Api {
         _module: module as usize,
-        _init: init,
         shutdown,
-        is_supported,
         evaluate,
         set_tag_for_frame,
         set_tag,
         set_constants,
-        get_feature_version,
         upgrade_interface,
         get_native_interface,
-        get_feature_function,
         get_new_frame_token,
-        set_d3d_device,
         dlss_set_options,
         dlss_get_state,
         dlssg_set_options,
         dlssg_get_state,
         reflex_set_options,
-        reflex_sleep,
         pcl_set_marker,
         dlss_supported,
         dlssg_supported,
         dlss_version,
-        dlssg_version,
     })
 }
 

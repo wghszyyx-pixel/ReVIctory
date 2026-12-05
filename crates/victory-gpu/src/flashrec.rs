@@ -1757,18 +1757,4 @@ mod tests {
         assert_eq!(&hl[0..3], &[255, 40, 180]);
         assert_eq!(&hl[3..6], &[40, 40, 40]);
     }
-
-    /// How long a 4K frame takes the keeping thread and a saving one.
-    #[test]
-    #[ignore = "a measurement"]
-    fn how_long_a_frame_takes() {
-        let rows: Vec<u8> = (0..3840usize * 2160).flat_map(|n| ((n * n / 977) as u32).to_le_bytes()).collect();
-        let began = std::time::Instant::now();
-        let (w, h, rgb) = shrink(&rows, 3840, 2160, 3840 * 4, 2, Pixel::Rgba);
-        let shrunk = began.elapsed();
-        let _ = parts(&rgb, w, h);
-        let compared = began.elapsed();
-        let png = crate::capture::png(w as u32, h as u32, &rgb);
-        println!("shrunk {shrunk:?}, compared {:?}, png {:?} of {} bytes", compared - shrunk, began.elapsed() - compared, png.len());
-    }
 }

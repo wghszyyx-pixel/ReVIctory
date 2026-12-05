@@ -44,6 +44,11 @@ const MOUSE_LEAVE: u32 = 0x02A3;
 static QUEUE: Mutex<Vec<(Raw, Mods)>> = Mutex::new(Vec::new());
 /// The window messages come from.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// The window the title's messages come from (`0` before one is made).
+pub(crate) fn window() -> windows_sys::Win32::Foundation::HWND {
+    WINDOW.load(Relaxed) as windows_sys::Win32::Foundation::HWND
+}
+
 /// A message has come through [`message`]: the keys are taken there.
 static SEEN: AtomicBool = AtomicBool::new(false);
 /// A high surrogate waiting for its low half.
@@ -137,7 +142,7 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
             return Some(0);
         }
-        if !super::captured() {
+        if !super::overlay_active() {
             return None;
         }
         if key_down && vk == VK_ESCAPE && !super::ui::wants_keyboard() {
@@ -148,10 +153,13 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
             return Some(0);
         }
+        if !super::captured() {
+            return None;
+        }
         push(Raw::Key { vk, pressed: key_down, repeat }, mods());
         return Some(0);
     }
-    if !super::captured() {
+    if !super::overlay_active() {
         return None;
     }
     match msg {
@@ -192,6 +200,9 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             Some(0)
         }
         WM_CHAR => {
+            if !super::captured() {
+                return None;
+            }
             let unit = wparam as u16;
             if (0xD800..0xDC00).contains(&unit) {
                 HIGH.store(unit, Relaxed);
@@ -207,10 +218,18 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
             Some(0)
         }
-        WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR | WM_UNICHAR | WM_HOTKEY | WM_APPCOMMAND => Some(0),
+        WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR | WM_UNICHAR | WM_HOTKEY | WM_APPCOMMAND => {
+            if super::captured() { Some(0) } else { None }
+        }
         // Raw input must still be let go of by the system.
         // SAFETY: the window's own message, answered as the system would.
-        WM_INPUT => Some(unsafe { DefWindowProcW(window, msg, wparam, lparam) }),
+        WM_INPUT => {
+            if super::captured() {
+                Some(unsafe { DefWindowProcW(window, msg, wparam, lparam) })
+            } else {
+                None
+            }
+        }
         WM_SETCURSOR if lparam as u32 & 0xFFFF == HTCLIENT => {
             // SAFETY: a system cursor, set on the window's thread.
             unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id())) };

@@ -74,7 +74,6 @@ mod ffi {
 
     pub const CREATE_FRAMEGENERATION: u64 = 0x2_0001;
     pub const CONFIGURE_FRAMEGENERATION: u64 = 0x2_0002;
-    pub const DISPATCH_FRAMEGENERATION: u64 = 0x2_0003;
     pub const PREPARE: u64 = 0x2_0004;
     pub const PREPARE_V2: u64 = 0x2_000c;
     pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x2_000e;

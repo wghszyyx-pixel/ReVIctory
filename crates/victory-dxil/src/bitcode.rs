@@ -113,9 +113,8 @@ pub enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
-    // Kept for LLVM bitcode opcode completeness; f32->f16 uses dx.op.legacyF32ToF16
-    // (`f16_result` / `f16_toward_zero`) to match RDNA rounding/overflow semantics.
-    #[allow(dead_code)]
+    // f32->f16 uses dx.op.legacyF32ToF16 (`f16_result` / `f16_toward_zero`)
+    // where RDNA rounding/overflow semantics are required.
     FpTrunc = 7,
     FpExt = 8,
     Bitcast = 11,
@@ -131,7 +130,6 @@ pub mod pred {
     pub const OLE: u8 = 5;
     // Not emitted: the AMD D3D12 driver treats it as UNE, so `v_cmp_lg`
     // lowers as OLT | OGT instead.
-    #[allow(dead_code)]
     pub const ONE: u8 = 6;
     pub const ORD: u8 = 7;
     pub const UNO: u8 = 8;
@@ -439,6 +437,21 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    /// Number of non-terminator instructions currently in `block`.
+    pub fn block_len(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// Moves instructions pushed to `block` since `mark` to the front of `block`
+    /// while preserving their order (used for lazy entry-block initialization).
+    pub fn prepend_from(&mut self, block: usize, mark: usize) {
+        let body = &mut self.blocks[block].body;
+        if mark > 0 && mark < body.len() {
+            let shift = body.len() - mark;
+            body.rotate_right(shift);
+        }
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -561,6 +574,12 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+    pub fn block_term(&self, block: usize) -> Option<Term> {
+        self.blocks[block].term
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -1341,27 +1360,6 @@ mod tests {
         ] {
             let bytes = synthetic(regs, stages, read).write();
             assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
-        }
-    }
-
-    #[test]
-    #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
-    fn bench_write() {
-        for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
-            let m = synthetic(regs, stages, read);
-            let bytes = m.write();
-            let runs = 5;
-            let t = std::time::Instant::now();
-            for _ in 0..runs {
-                std::hint::black_box(m.write());
-            }
-            let per = t.elapsed() / runs;
-            println!(
-                "write {regs} regs x {stages} stages ({} insts): {per:?}, {} bytes, fnv {:#018x}",
-                m.insts.len(),
-                bytes.len(),
-                fnv(&bytes)
-            );
         }
     }
 }

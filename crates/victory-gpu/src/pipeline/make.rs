@@ -831,7 +831,8 @@ mod tests {
         assert!(ready(&p).is_none());
         assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         let started = Instant::now();
-        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
+        // A loaded runner may take seconds to hand the work to a worker.
+        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(60) {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));

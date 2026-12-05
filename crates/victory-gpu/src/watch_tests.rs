@@ -1607,8 +1607,7 @@ mod many_askers_tests {
                         let to = page + 1 + next((PAGES - page).min(3));
                         // Written through one view, asked about at another.
                         let (through, asked) = (all[next(VIEWS)], next(VIEWS));
-                        #[allow(unused_assignments)]
-                        let mut how = 0;
+                        let how: usize;
                         let (at, last) = (all[asked], &mut last[asked]);
                         if next(4) != 0 {
                             // As in the test above, or after a word of ours,
@@ -1632,7 +1631,7 @@ mod many_askers_tests {
                                 continue;
                             }
                             let reading = (next(3) == 0).then(super::title_memory_reading);
-                            how = usize::from(reading.is_some());
+                            let mut h = usize::from(reading.is_some());
                             let beside = reading.as_ref().and_then(|_| crate::inplace::beside(word, 8));
                             if let Some(to) = beside {
                                 unsafe { (to as *mut u64).write_volatile(2) };
@@ -1640,13 +1639,14 @@ mod many_askers_tests {
                                 past.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 assert_eq!(unsafe { (word as *const u64).read_volatile() }, 2, "put elsewhere");
                             } else {
-                                how += 2;
+                                h += 2;
                                 if next(4) == 0 {
                                     super::writing(word, 8);
-                                    how += 4;
+                                    h += 4;
                                 }
                                 unsafe { (word as *mut u64).write_volatile(1) };
                             }
+                            how = h;
                         } else {
                             // Nothing written: what is asked counts as before.
                             by_bits.fetch_add(
@@ -2880,5 +2880,139 @@ mod kernel_write_tests {
         note_global_our_write();
         assert!(!our_direct_writes_clean(addr_b / PAGE, addr_b / PAGE + 1, gen2));
         assert!(!our_any_writes_clean(addr_b, addr_b + PAGE, gen2));
+    }
+
+    #[test]
+    fn hot_rest_spreads_expiry_across_blocks_and_survives_frame_hitches() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::REST_IN_TEST.set(std::time::Duration::from_millis(3));
+        super::HOT_IN_TEST.set(1000);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::REST_IN_TEST.set(std::time::Duration::ZERO);
+                super::HOT_IN_TEST.set(0);
+            }
+        }
+        let _reset = Reset;
+
+        // Per-block phase jitter spreads a saturated hot block's expiry across [750ms, 1250ms)
+        // so blocks opened on the same frame do not expire simultaneously in one frame.
+        let rest = std::time::Duration::from_millis(3);
+        let opened = super::Opened { at: std::time::Instant::now(), hot: 10 };
+        let mut min_ms = u128::MAX;
+        let mut max_ms = 0u128;
+        let mut distinct = std::collections::HashSet::new();
+        for block in 0x1000..0x1100usize {
+            let d = opened.rest(block, rest).as_millis();
+            assert!((750..1250).contains(&d), "jittered hot rest out of [750, 1250) ms: {d} ms");
+            min_ms = min_ms.min(d);
+            max_ms = max_ms.max(d);
+            distinct.insert(d);
+        }
+        assert!(distinct.len() > 32, "expected wide expiry spread, got {} distinct ms values", distinct.len());
+        assert!(max_ms - min_ms >= 350, "expected >= 350 ms spread, got {}..{}", min_ms, max_ms);
+
+        // A hot block written again after a 110 ms hitch (previously > 53 ms reset it to hot=0)
+        // stays hot instead of falling into a per-frame VirtualProtect death spiral.
+        let g = super::guards();
+        let block = 0x7_7777usize;
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(110), hot: 0 });
+        }
+        g.opened(block);
+        let after_hitch = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert!(after_hitch.hot >= 2, "expected hot promotion after 110ms hitch, got hot={}", after_hitch.hot);
+
+        // After a longer pause (> HOT_GRACE past rest, < HOT_COOLDOWN), step down gently instead of snapping to 0.
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(
+                block,
+                super::Opened {
+                    at: std::time::Instant::now() - std::time::Duration::from_millis(1700),
+                    hot: 8,
+                },
+            );
+        }
+        g.opened(block);
+        let after_pause = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert_eq!(after_pause.hot, 7, "expected gentle cooldown from 8 -> 7");
+        g.opened.lock().unwrap().remove(&block);
+    }
+
+    #[test]
+    fn query_uncommitted_matches_virtual_query_across_windows_allocation_kinds() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            MEM_RESERVE_PLACEHOLDER, MapViewOfFile, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        const LEN: usize = 8 * BLOCK;
+
+        // 1. Placeholder reservation: wholly uncommitted, is_placeholder == true.
+        // SAFETY: reserves an unused placeholder range and frees it before returning.
+        let ph = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(ph, 0);
+        let ph_block = ph / BLOCK;
+        let (end, is_ph) = super::query_uncommitted(ph_block);
+        assert!(is_ph, "expected placeholder flag on MEM_RESERVE_PLACEHOLDER");
+        assert_eq!(end, super::uncommitted_end_vq(ph_block));
+        assert_eq!(end, ph_block + 8);
+        // SAFETY: matches VirtualAlloc2 above.
+        unsafe { VirtualFree(ph as *mut _, 0, MEM_RELEASE) };
+
+        // 2. Private MEM_RESERVE (0 committed): wholly uncommitted, is_placeholder == false.
+        // SAFETY: reserves private address space and frees it below.
+        let res = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(res, 0);
+        let res_block = res / BLOCK;
+        let (end, is_ph) = super::query_uncommitted(res_block);
+        assert!(!is_ph);
+        assert_eq!(end, super::uncommitted_end_vq(res_block));
+        assert_eq!(end, res_block + 8);
+
+        // 3. Partially committed private VAD (first 2 blocks committed, rest reserved).
+        // SAFETY: commits 2 blocks inside `res`.
+        let c = unsafe { VirtualAlloc(res as *mut _, 2 * BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_eq!(c, res);
+        assert_eq!(super::query_uncommitted(res_block), (res_block, false));
+        assert_eq!(super::query_uncommitted(res_block + 2), (super::uncommitted_end_vq(res_block + 2), false));
+        assert_eq!(super::query_uncommitted(res_block + 2).0, res_block + 8);
+
+        // 4. Fully committed private VAD.
+        // SAFETY: commits the remaining 6 blocks inside `res`.
+        let c2 = unsafe { VirtualAlloc((res + 2 * BLOCK) as *mut _, 6 * BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_eq!(c2, res + 2 * BLOCK);
+        assert_eq!(super::query_uncommitted(res_block), (res_block, false));
+        // SAFETY: frees `res`.
+        unsafe { VirtualFree(res as *mut _, 0, MEM_RELEASE) };
+
+        // 5. Mapped section view (`MapViewOfFile`): MUST report committed (`end == block`), never uncommitted!
+        // SAFETY: creates a temporary pagefile-backed section, maps it, then unmaps and closes it.
+        unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, LEN);
+            assert!(!view.Value.is_null());
+            let v_block = view.Value as usize / BLOCK;
+            assert_eq!(super::query_uncommitted(v_block), (v_block, false));
+            UnmapViewOfFile(view);
+            CloseHandle(section);
+        }
     }
 }

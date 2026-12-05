@@ -173,6 +173,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Before anything else lands below 4 GiB: room for the title's
+        // 32-bit graphics heap (`VICTORY_LOW_WINDOW_MB`).
+        victory_hle::modules::xmem::reserve_low_window();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -288,6 +291,15 @@ pub fn run(
         save_profile,
         saves_dir.display()
     );
+    // Last run's saves kept before this one touches them: a launch is the
+    // only moment the layer knows a session is about to start.
+    if execute && std::env::var("VICTORY_SAVE_BACKUPS").ok().as_deref() != Some("0") {
+        match victory_hle::profiles::backup_saves(&title_data_dir, &raw_profile) {
+            Ok(Some(backup)) => println!("saves backup   {}", backup.display()),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch"),
+        }
+    }
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
@@ -364,9 +376,42 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
+        use crate::prompts::{CodeOffset, HookOffsets, PointerOffset, Style};
+        let style = match std::env::var("VICTORY_PROMPTS") {
+            Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
+            Ok(style) if style.eq_ignore_ascii_case("keyboard") => Some(Style::KeyCaps),
+            _ => None,
+        };
+        // The hook reads addresses that are fixed in this title build only.
+        const SUPPORTED: &str =
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        if let Some(style) = style {
+            if hash.as_str() == SUPPORTED {
+                let offsets = HookOffsets {
+                    movie_address_builder: PointerOffset(0x62f_3388),
+                    string_assign: CodeOffset(0xeb_ba60),
+                };
+                // SAFETY: the title image matches these offsets and has not run.
+                match unsafe { crate::prompts::hook::install(&image, offsets, style) } {
+                    Ok(()) => tracing::info!(?style, "button prompts enabled"),
+                    Err(error) => tracing::warn!(%error, ?style, "could not enable button prompts"),
+                }
+            } else {
+                tracing::warn!(
+                    build = %hash,
+                    ?style,
+                    "button prompts are unavailable for this title build"
+                );
+            }
+        }
+    }
+    if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        unsafe {
+            victory_loader::write_sites::apply_asked(&image_name, image.base(), size);
+            victory_loader::watchdog::apply_asked(image.base(), size, &hash);
+        }
     }
     // Surgical recompilation (VICTORY_RECOMP=1, or VICTORY_RECOMP_TABLES /
     // VICTORY_RECOMP_RING / VICTORY_RECOMP_READBACK): replaces hot
@@ -530,6 +575,15 @@ pub fn run(
         // VICTORY_DOF, and F1 Game Settings tab; on by default).
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_hle::install_postfx(image.base(), size) };
+        // Native in-game Graphics settings tab & English text fallback
+        // (VICTORY_GRAPHICS_MENU, on unless 0).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::graphics_menu::apply_asked(image.base(), size) };
+        // Force-disable RAGE/ROS telemetry submission, 2 MiB telemetrycache.dat
+        // creation/encryption, and Breakpad/Backtrace minidump HTTP uploads
+        // (VICTORY_DISABLE_TELEMETRY, on unless 0).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::telemetry::apply_asked(image.base(), size) };
     }
     // The Cheats tab needs a call-in on the threads with the game's task
     // queues (VICTORY_TITLE_QUEUE_HOOK, on unless 0): its task-queue
@@ -541,6 +595,10 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet; the
         // hook is a function of ours of that signature that does not unwind.
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
+        let cam_hook: extern "system" fn(*mut u8, usize, usize) = victory_hle::title_camera_hook;
+        // SAFETY: same as above; per-frame camera frame hook for live FOV & Free-Cam.
+        unsafe { victory_loader::camera_hook::apply_asked(image.base(), size, cam_hook as usize) };
+        victory_hle::sync_camera_hook_state();
     }
     // The output size, ultrawide aspect-ratio patch, and (when PC FSR/DLSS is
     // not already patching the upscaler) render scale / upscaler picker
@@ -567,6 +625,18 @@ pub fn run(
         // Opt-in persistent LOD and culling overrides (VICTORY_LOD_SCALE,
         // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
+    // The title's pad effects on a DualSense or DualShock 4
+    // (VICTORY_DUALSENSE, VICTORY_DUALSHOCK) and their log
+    // (VICTORY_PAD_EFFECTS_LOG); off without them.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::pad_effects::apply_asked(image.base(), size) };
+        // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
+        // SAFETY: as above.
+        unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
